@@ -1,14 +1,17 @@
 mod addr;
 mod case;
+mod detect;
 mod engine;
 mod export;
 mod generate;
 mod index;
 mod ingest;
+mod like;
 mod parse;
 mod query;
 mod rules;
 mod scan;
+mod sigma;
 #[cfg(test)]
 mod tests;
 mod timeparse;
@@ -83,14 +86,50 @@ enum Cmd {
         #[arg(long)]
         workers: Option<usize>,
     },
+    /// Look for known threats using Sigma detection rules
+    ///
+    /// Rules are the usual .yml files: name files, folders or .zip downloads of them.
+    /// Rules that need fields or kinds of log this case doesn't have are left out.
+    /// To see the events behind a result: search CASE --sigma RULE.yml
+    Detect {
+        case: PathBuf,
+        #[arg(required = true)]
+        rules: Vec<PathBuf>,
+        /// How Sigma's names correspond to yours (see `rules sigma-map`)
+        #[arg(long)]
+        map: Option<PathBuf>,
+        /// Leave out rules less serious than this
+        #[arg(long, value_enum)]
+        level: Option<sigma::Level>,
+        /// Only look at events matching this search
+        #[arg(long, short = 'q', default_value = "", allow_hyphen_values = true)]
+        query: String,
+        /// Events at or after this time (UTC)
+        #[arg(long)]
+        from: Option<String>,
+        /// Events before this time (UTC)
+        #[arg(long)]
+        to: Option<String>,
+        /// List the rules that weren't run, and why
+        #[arg(long)]
+        why: bool,
+        #[command(flatten)]
+        out: OutArgs,
+    },
     /// Browse a case in the web browser (this machine only)
     Serve {
         case: PathBuf,
+        #[command(flatten)]
+        sigma: SigmaArgs,
         #[arg(long, default_value_t = 7514)]
         port: u16,
     },
     /// Browse a case in the terminal
-    Tui { case: PathBuf },
+    Tui {
+        case: PathBuf,
+        #[command(flatten)]
+        sigma: SigmaArgs,
+    },
     /// Print or export matching events
     Search {
         case: PathBuf,
@@ -153,7 +192,7 @@ enum Cmd {
         #[arg(long)]
         sources: bool,
     },
-    /// Work with parsing rules
+    /// Work with parsing rules, for logs in unusual formats
     #[command(subcommand)]
     Rules(RulesCmd),
     /// Make synthetic log files of any size, for stress tests and practice
@@ -202,6 +241,8 @@ enum Cmd {
 enum RulesCmd {
     /// Print an annotated example rules file
     Example,
+    /// Print the default map of Sigma's field and log names, to adapt for `--map`
+    SigmaMap,
     /// Show how the first lines of a file would be parsed, without ingesting
     Test {
         rules: PathBuf,
@@ -211,6 +252,26 @@ enum RulesCmd {
         #[arg(long, default_value = "UTC")]
         tz: String,
     },
+}
+
+#[derive(Args)]
+struct SigmaArgs {
+    /// Sigma rules to load: a file, folder or .zip (can be repeated)
+    #[arg(long, value_name = "RULES")]
+    sigma: Vec<PathBuf>,
+    /// How Sigma's names correspond to yours (see `rules sigma-map`)
+    #[arg(long, value_name = "FILE")]
+    sigma_map: Option<PathBuf>,
+}
+
+impl SigmaArgs {
+    fn load(&self) -> Result<sigma::Rules> {
+        let r = sigma::Rules::load(&self.sigma, self.sigma_map.as_deref())?;
+        if !self.sigma.is_empty() {
+            eprintln!("loaded {} Sigma rule(s); {} couldn't be used", thousands(r.rules.len() as u64), thousands(r.problems.len() as u64));
+        }
+        Ok(r)
+    }
 }
 
 #[derive(Args)]
@@ -224,11 +285,25 @@ struct FilterArgs {
     /// Events before this time (UTC)
     #[arg(long)]
     to: Option<String>,
+    /// Only events that a Sigma rule matches (any of them, if there are several)
+    #[arg(long, value_name = "RULES")]
+    sigma: Vec<PathBuf>,
+    /// How Sigma's names correspond to yours (see `rules sigma-map`)
+    #[arg(long, value_name = "FILE", requires = "sigma")]
+    sigma_map: Option<PathBuf>,
 }
 
 impl FilterArgs {
-    fn get(self) -> Result<Filter> {
-        Filter::new(&self.query, self.from.as_deref(), self.to.as_deref())
+    fn get(self, e: &Engine) -> Result<Filter> {
+        let mut f = Filter::new(&self.query, self.from.as_deref(), self.to.as_deref())?;
+        if !self.sigma.is_empty() {
+            let r = sigma::Rules::load(&self.sigma, self.sigma_map.as_deref())?;
+            for p in &r.problems {
+                eprintln!("warning: {}: {}", printable(&p.file), printable(&p.why));
+            }
+            f.rule = Some(detect::events_of_all(&r, &e.snapshot().columns)?);
+        }
+        Ok(f)
     }
 }
 
@@ -347,14 +422,26 @@ async fn run(cmd: Cmd) -> Result<()> {
                 build_index(&case, workers, true)?;
             }
         }
-        Cmd::Serve { case, port } => web::serve(open(&case)?, port).await?,
-        Cmd::Tui { case } => {
+        Cmd::Detect { case, rules, map, level, query, from, to, why, out } => {
             let e = open(&case)?;
-            tokio::task::block_in_place(|| tui::run(e))?
+            let f = Filter::new(&query, from.as_deref(), to.as_deref())?;
+            let rules = sigma::Rules::load(&rules, map.as_deref())?;
+            let r = detect::run(&e, &rules, &f, level, |n, of| {
+                if of > 1 {
+                    eprintln!("pass {} of {of}", n + 1);
+                }
+            });
+            print_report(&r.await?, &out, why)?;
+        }
+        Cmd::Serve { case, sigma, port } => web::serve(open(&case)?, sigma.load()?, port).await?,
+        Cmd::Tui { case, sigma } => {
+            let e = open(&case)?;
+            let rules = sigma.load()?;
+            tokio::task::block_in_place(|| tui::run(e, rules))?
         }
         Cmd::Search { case, filter, fields, limit, oldest, out } => {
             let e = open(&case)?;
-            let f = filter.get()?;
+            let f = filter.get(&e)?;
             // few enough rows to hold: see which columns they use instead of searching twice
             if fields.is_empty() && out.format() == Format::Csv && (1..=10_000).contains(&limit) {
                 let t = e.search_table(&f, limit, oldest).await?;
@@ -389,18 +476,18 @@ async fn run(cmd: Cmd) -> Result<()> {
         Cmd::Top { case, fields, filter, limit, out } => {
             let e = open(&case)?;
             let fields: Vec<String> = fields.split(',').map(|f| f.trim().to_string()).filter(|f| !f.is_empty()).collect();
-            let t = e.top(&filter.get()?, &fields, limit).await?;
+            let t = e.top(&filter.get(&e)?, &fields, limit).await?;
             emit(&t, &out)?;
         }
         Cmd::Fields { case, filter } => {
             let e = open(&case)?;
-            let rows = e.fields(&filter.get()?).await?;
+            let rows = e.fields(&filter.get(&e)?).await?;
             let rows = rows.into_iter().map(|(f, n)| vec![f.into(), n.into()]).collect();
             print_table(&Table { columns: vec!["field".into(), "events".into()], rows, truncated: false }, false)?;
         }
         Cmd::Hist { case, filter, buckets } => {
             let e = open(&case)?;
-            let h = e.histogram(&filter.get()?, buckets).await?;
+            let h = e.histogram(&filter.get(&e)?, buckets).await?;
             let max = h.counts.iter().copied().max().unwrap_or(0).max(1);
             let mut o = std::io::stdout().lock();
             for (i, n) in h.counts.iter().enumerate() {
@@ -423,6 +510,7 @@ async fn run(cmd: Cmd) -> Result<()> {
         }
         Cmd::Info { case, sources } => info(&open(&case)?, sources)?,
         Cmd::Rules(RulesCmd::Example) => print!("{}", rules::EXAMPLE),
+        Cmd::Rules(RulesCmd::SigmaMap) => print!("{}", sigma::MAP_EXAMPLE),
         Cmd::Rules(RulesCmd::Test { rules, file, lines, tz }) => test_rules(&rules, &file, lines, zone(&tz)?)?,
         Cmd::Syntax => print!("{}", query::HELP),
     }
@@ -547,6 +635,45 @@ fn test_rules(rules: &std::path::Path, file: &std::path::Path, lines: usize, tz:
     Ok(())
 }
 
+fn print_report(r: &detect::Report, out: &OutArgs, why: bool) -> Result<()> {
+    if out.format() == Format::Table && out.output.is_none() {
+        let mut o = std::io::stdout().lock();
+        for h in &r.hits {
+            let what = if h.correlation { "alert(s)" } else { "event(s)" };
+            let level = sigma::Level::name(h.level);
+            let dash = |t: &Option<String>| t.clone().unwrap_or_else(|| "undated".into());
+            writeln!(o, "{:<13} {}", if level.is_empty() { "-" } else { level }, printable(&h.title))?;
+            writeln!(o, "{:14}{} {what}, {} to {}", "", thousands(h.count), dash(&h.first), dash(&h.last))?;
+            for (g, n) in &h.groups {
+                writeln!(o, "{:14}  {}{}", "", printable(g), if *n > 1 { format!("  ({} times)", thousands(*n)) } else { String::new() })?;
+            }
+            for n in &h.notes {
+                writeln!(o, "{:14}note: {}", "", printable(n))?;
+            }
+            writeln!(o, "{:14}{}\n", "", printable(&h.file))?;
+        }
+    } else {
+        emit(&r.table(), out)?;
+    }
+    if why {
+        for (title, w) in &r.not_applicable {
+            eprintln!("not run: {}: {}", printable(title), printable(w));
+        }
+        for (file, w) in &r.problems {
+            eprintln!("unusable: {}: {}", printable(file), printable(w));
+        }
+    }
+    eprintln!(
+        "{} of {} rules found something. {} more can't apply to this case, {} couldn't be used{}",
+        thousands(r.hits.len() as u64),
+        thousands(r.ran as u64),
+        thousands(r.not_applicable.len() as u64),
+        thousands(r.problems.len() as u64),
+        if why || r.not_applicable.len() + r.problems.len() == 0 { "" } else { " (--why lists them)" }
+    );
+    Ok(())
+}
+
 fn emit(t: &Table, out: &OutArgs) -> Result<()> {
     if out.format() == Format::Table && out.output.is_none() {
         return print_table(t, false);
@@ -616,6 +743,9 @@ mod cli_tests {
             "index c --remove",
             "generate d -s 5GB --files 3 --sources asa,web --plant x --plant-count 4 --start 2026-07-01",
             "ingest c logs --index",
+            "detect c rules more.zip --level high -q action=deny -f json",
+            "search c action=deny --sigma r.yml",
+            "serve c --sigma a --sigma b --sigma-map m.yml",
         ] {
             Cli::try_parse_from(["x"].into_iter().chain(args.split(' '))).unwrap_or_else(|e| panic!("{args}: {e}"));
         }

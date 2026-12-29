@@ -1,24 +1,22 @@
-Newest-first searching, and an index that understands IPv4, IPv6 and MAC addresses. Cases from earlier versions open as they are.
+Run Sigma detection rules against a case, and write parsing rules in YAML. Cases and indexes from v0.12.0 work as they are.
 
-**If you have an index, rebuild it:** run `emergency-siem index mycase`. Until then searches still give correct results, but at unindexed speed.
+```
+emergency-siem detect mycase sigma_core.zip --level medium
+emergency-siem search mycase --sigma rule.yml        # the events behind a result
+emergency-siem serve  mycase --sigma sigma_core.zip  # Detections tab; in the terminal UI, press d
+```
 
-Measured on 160 GB of generated logs (647 million events):
+- **Sigma rules:** load files, folders or a [SigmaHQ](https://github.com/SigmaHQ/sigma/releases) .zip as downloaded, or add rule files in the web UI
+- **Correlations:** `event_count`, `value_count`, `temporal` and `temporal_ordered`, for things like "10 failed logins on one host in 5 minutes"
+- **Field names:** common Sigma names are matched to what logs call them. Adapt the rest with `rules sigma-map` and `--map`
+- **YAML parsing rules:** `--rules` accepts `.yml` and `.yaml` files with the same settings as TOML
 
-| Search | v0.11.0, no index | v0.11.0, index | v0.12.0, no index | v0.12.0, index |
-|---|---|---|---|---|
-| One IP address, newest 100 | 41 s | 8.5 s | 5.8 s | **1.5 s** |
-| One MAC address | 28 s | 27 s | 32 s | **0.5 s** |
-| Rare text, 7 matches | 30 s | 0.5 s | 32 s | 0.6 s |
+Of 3,672 published rules compared with pySigma on made-up events, 3,670 gave the same counts; the other two involve non-English capitals, which the comparison database couldn't match. Keyword-only and correlation rules weren't part of that comparison. SigmaHQ's core set took 142 s on 160 GB of generated logs (647 million events).
 
-- **Newest first:** on large cases, a search with a limit reads the newest data first and stops once it has enough, with or without an index
-- **Addresses in any spelling:** `2001:db8::1` finds `2001:0DB8:0:0:0:0:0:1`, and `0011.2233.4455` finds `00-11-22-33-44-55`
-- **Networks anywhere in a line:** search for just `10.1.0.0/16`, without naming a field
-- **Faster CSV export:** exports of up to 10,000 rows search once instead of twice, and include only the columns those rows use
-
-**What changed**
-- An unquoted address now means exactly that address: `10.1.2.3` no longer matches inside `10.1.2.34`. Put quotes around it to search for the literal text.
-- Without an index, searches with few or no matches are slightly slower: about 2 seconds in 30 at this size, and 4 for MAC addresses.
-- Building the index takes about 20% longer, and it is about 4% bigger.
+**Read results with care**
+- No hits isn't an all-clear. Most published rules need Windows, Sysmon or cloud logs, and rules your case has no fields or events for aren't run. `--why` lists them.
+- Rules that only look for keywords can match a lot of harmless lines. Results say so when a rule was tried on every event because its log source isn't in the map.
+- Not supported: old `| count()` conditions, regular expressions with lookaround, and Sigma filters. Such rules are reported as unusable.
 
 **Downloads:** each archive holds a single self-contained executable, with nothing to install. They aren't code-signed, so Windows SmartScreen may warn on first run; check the download against `SHA256SUMS`.
 

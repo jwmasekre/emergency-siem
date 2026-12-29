@@ -520,8 +520,8 @@ async fn newest_first_returns_the_same_events() {
     let day = |s| Some(crate::timeparse::user_input(s).unwrap());
     let filters = [
         q(""), q("n=777"), q("action=deny"), q("n=(1,2,5,6)"), q("nosuchthing"), q("x=*"), q("_time>=2031-01-01"),
-        Filter { q: "action=deny".into(), from: day("2026-07-04 12:10:00"), to: day("2026-07-04 14:00:00") },
-        Filter { q: "".into(), from: day("2030-01-01"), to: None },
+        Filter { q: "action=deny".into(), from: day("2026-07-04 12:10:00"), to: day("2026-07-04 14:00:00"), rule: None },
+        Filter { q: "".into(), from: day("2030-01-01"), to: None, rule: None },
     ];
     for index in [false, true] {
         if index {
@@ -548,4 +548,104 @@ async fn newest_first_returns_the_same_events() {
             }
         }
     }
+}
+
+fn sigma(yaml: &str) -> crate::sigma::Rules {
+    let mut r = crate::sigma::Rules { map: crate::sigma::Mapping::load(None).unwrap(), ..Default::default() };
+    r.add_text("test.yml", yaml);
+    assert!(r.problems.is_empty(), "{}", r.problems[0].why);
+    r
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn detection_rules() {
+    let d = Dir::new();
+    d.write("a.log", lines(0..3000));
+    d.write("b.log", "<13>Jul  4 13:00:00 web sshd[5]: Corrupted MAC on input\n<13>Jul  4 13:00:00 web other[5]: corrupted mac on input\n{\"path\":\"C:\\\\Temp\\\\evil.exe\",\"Cased\":\"AbC\"}\n");
+    d.ingest();
+    let rule = |title: &str, source: &str, detection: &str| format!("title: {title}\nlogsource: {{{source}}}\ndetection:\n{detection}\n---\n");
+    let cases = [
+        ("s: {action: DENY}\n  condition: s", "", 300),
+        ("s: {n|lt: 10}\n  f: {action: allow}\n  condition: s and not f", "", 1),
+        ("s: {msg|contains: 'IT 29', msg|endswith: '9'}\n  condition: s", "", 3), // 299, 2909..2999 too: see below
+        ("s: {src_ip|cidr: 10.0.0.0/24}\n  condition: s", "", 256),
+        ("s: ['corrupted MAC on']\n  condition: s", "product: linux, service: sshd", 1),
+        ("s: ['corrupted MAC on']\n  condition: s", "product: toaster", 2),
+        ("s: {path|endswith: '\\EVIL.exe'}\n  condition: s", "", 1),
+        ("s: ['C:\\Temp\\evil']\n  condition: s", "", 1),
+        ("s: {cased|cased: abc}\n  condition: s", "", 0),
+        ("s: {cased|cased: AbC}\n  condition: s", "", 1),
+        ("s: {cased|re: ^Ab}\n  condition: s", "", 1),
+        ("s: {action: null}\n  condition: s", "", 3),
+        ("s: {action|exists: true}\n  condition: s", "", 3000),
+        ("s: {action|neq: deny}\n  condition: s", "", 2700),
+        ("s: {n: 5}\n  condition: s", "", 1),
+        ("s: {n: '29?'}\n  condition: s", "", 10),
+        ("s: {_level: 5}\n  condition: s", "", 2),
+        ("a1: {n: 5}\n  a2: {n: 6}\n  condition: 1 of a*", "", 2),
+    ];
+    let yaml: String = cases.iter().enumerate().map(|(i, (d, s, _))| rule(&format!("r{i}"), s, &format!("  {d}"))).collect();
+    let rules = sigma(&yaml);
+    for indexed in [false, true] {
+        if indexed {
+            d.index();
+        }
+        let e = d.engine();
+        let r = crate::detect::run(&e, &rules, &q(""), None, |_, _| {}).await.unwrap();
+        assert!(r.problems.is_empty() && r.not_applicable.is_empty() && r.ran == cases.len(), "{:?} {:?}", r.problems, r.not_applicable);
+        for (i, (det, _, want)) in cases.iter().enumerate() {
+            let got = r.hits.iter().find(|h| h.title == format!("r{i}")).map_or(0, |h| h.count);
+            let want = if i == 2 { (0..3000).filter(|n| n.to_string().starts_with("29") && n % 10 == 9).count() as u64 } else { *want };
+            assert_eq!(got, want, "{det}");
+            // the search behind "show events" agrees
+            let f = Filter { rule: Some(crate::detect::events_of(&rules, i, &e.snapshot().columns).unwrap()), ..q("") };
+            assert_eq!(e.histogram(&f, 10).await.unwrap().total, want, "{det}");
+            assert_eq!(e.search(&f, &[], 5000, 0, false).await.unwrap().len() as u64, want, "{det}");
+        }
+        let r = crate::detect::run(&e, &rules, &q("n<100"), None, |_, _| {}).await.unwrap();
+        assert_eq!(r.hits.iter().find(|h| h.title == "r0").unwrap().count, 10);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn correlations() {
+    let d = Dir::new();
+    let mut log = String::new();
+    let mut add = |s: u32, text: &str| log += &format!("<13>Jul  4 12:{:02}:{:02} web app[1]: {text}\n", s / 60, s % 60);
+    for i in 0..12 {
+        add(i, &format!("ev=fail src=10.0.0.1 usr=u{} x=1", i % 3)); // twice five, two left over; only three users
+        add(i * 60, &format!("ev=fail src=10.0.0.2 usr=v{i} x=1")); // slow
+    }
+    add(20, "ev=ok src=10.0.0.1 who=u0 x=1");
+    add(700, "ev=ok src=10.0.0.3 who=v11 x=1");
+    add(710, "ev=fail src=10.0.0.3 usr=v11 x=1"); // wrong way round
+    add(5, "ev=fail nosrc=1 usr=u0");
+    d.write("a.log", log);
+    d.ingest();
+    let base = "title: f\nname: fail\ndetection: {s: {ev: fail}, condition: s}\n---\ntitle: o\nname: ok\ndetection: {s: {ev: ok}, condition: s}\n---\n";
+    let e = d.engine();
+    for (c, want, group) in [
+        ("type: event_count, rules: [fail], group-by: [src], timespan: 10s, condition: {gte: 5}", 2, "src=10.0.0.1"),
+        ("type: event_count, rules: [fail], group-by: [src], timespan: 10m, condition: {gt: 10}", 2, "src=10.0.0.1"),
+        ("type: event_count, rules: [fail], timespan: 1s, condition: {gte: 3}", 2, ""),
+        ("type: value_count, rules: [fail], group-by: [src], timespan: 10s, condition: {field: usr, gte: 3}", 4, "src=10.0.0.1"),
+        ("type: value_count, rules: [fail], group-by: [src], timespan: 10s, condition: {field: usr, gte: 4}", 0, ""),
+        ("type: temporal, rules: [fail, ok], group-by: [src], timespan: 30s", 2, "src=10.0.0.1"),
+        ("type: temporal_ordered, rules: [fail, ok], group-by: [src], timespan: 30s", 1, "src=10.0.0.1"),
+        ("type: temporal_ordered, rules: [fail, ok], group-by: [src], timespan: 5s", 0, ""),
+        ("type: temporal_ordered, rules: [fail, ok], group-by: [u], aliases: {u: {fail: usr, ok: who}}, timespan: 1m", 2, "u=u0"),
+    ] {
+        let rules = sigma(&format!("{base}title: c\nlevel: high\ncorrelation: {{{c}}}"));
+        let r = crate::detect::run(&e, &rules, &q(""), None, |_, _| {}).await.unwrap();
+        assert!(r.not_applicable.is_empty(), "{c}: {:?}", r.not_applicable);
+        assert!(r.hits.iter().all(|h| h.title != "f"), "the rules it builds on aren't reported");
+        let hit = r.hits.iter().find(|h| h.title == "c");
+        assert_eq!(hit.map_or(0, |h| h.count), want, "{c}: {:?}", hit.map(|h| &h.groups));
+        if !group.is_empty() {
+            assert!(hit.unwrap().groups.iter().any(|g| g.0 == group), "{c}: {:?}", hit.unwrap().groups);
+        }
+    }
+    let rules = sigma("title: c\ncorrelation: {type: event_count, rules: [nope], timespan: 1s, condition: {gte: 1}}");
+    let r = crate::detect::run(&e, &rules, &q(""), None, |_, _| {}).await.unwrap();
+    assert!(r.not_applicable[0].1.contains("isn't loaded: nope"));
 }

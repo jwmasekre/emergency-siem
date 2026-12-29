@@ -1,8 +1,8 @@
-//! User-supplied parsing rules (TOML) for formats the built-in parser doesn't know.
+//! User-supplied parsing rules (TOML or YAML) for formats the built-in parser doesn't know.
 
 use crate::parse::{self, Event, Fields};
 use crate::timeparse::{self, TimeCtx};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use chrono_tz::Tz;
 use regex::Regex;
 use serde::Deserialize;
@@ -20,7 +20,7 @@ pub struct RuleSet {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct File {
-    #[serde(default)]
+    #[serde(default, alias = "rules")]
     rule: Vec<Def>,
 }
 
@@ -85,11 +85,26 @@ struct Rule {
 impl RuleSet {
     pub fn load(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path).with_context(|| format!("reading rules file {}", path.display()))?;
-        Self::parse(&text).with_context(|| format!("in rules file {}", path.display()))
+        let yaml = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("yml") || e.eq_ignore_ascii_case("yaml"));
+        let rules = if yaml { Self::parse_yaml(&text) } else { Self::parse(&text) };
+        rules.with_context(|| format!("in rules file {}", path.display()))
+    }
+
+    pub fn parse_yaml(text: &str) -> Result<Self> {
+        let file: File = serde_saphyr::from_str_with_options(text, crate::sigma::yaml_options()).map_err(|e| {
+            let sigma = text.lines().any(|l| l.starts_with("detection:") || l.starts_with("logsource:"));
+            let hint = if sigma { "this looks like a Sigma rule: those are for `detect`, after ingesting. " } else { "" };
+            anyhow::anyhow!("{hint}{}", crate::sigma::yaml_error(e))
+        })?;
+        Self::new(file)
     }
 
     pub fn parse(text: &str) -> Result<Self> {
-        let file: File = toml::from_str(text)?;
+        Self::new(toml::from_str(text)?)
+    }
+
+    fn new(file: File) -> Result<Self> {
+        ensure!(!file.rule.is_empty(), "there are no rules in it");
         let rules = file.rule.into_iter().map(Rule::compile).collect::<Result<Vec<_>>>()?;
         for (i, r) in rules.iter().enumerate() {
             if rules[..i].iter().any(|o| o.def.name == r.def.name) {
@@ -330,6 +345,17 @@ columns = ["-", "_time", "serial", "type", "note"]
         assert_eq!(e.host.as_deref(), Some("pa-fw"));
         assert_eq!(time(&e), "2026-07-04 11:59:58");
         assert_eq!(e.field("note"), Some("a, \"b\""));
+    }
+
+    #[test]
+    fn yaml_rules_mean_the_same() {
+        let r = RuleSet::parse_yaml("rules:\n  - name: acme\n    scope: line\n    delimiter: '|'\n    columns: [_time, who, _msg]\n    time_format: '%d.%m.%Y %H:%M:%S'\n    set: {vendor: acme}\n").unwrap();
+        let ctx = TimeCtx::new(Tz::UTC, None, "2026-07-10T00:00:00Z".parse().unwrap());
+        let e = parse::parse_line("04.07.2026 10:00:00|bob|hi", "x", &r, &ctx);
+        assert_eq!((time(&e).as_str(), e.field("who"), e.field("vendor"), e.msg.as_ref()), ("2026-07-04 10:00:00", Some("bob"), Some("acme"), "hi"));
+        let e = RuleSet::parse_yaml("title: x\ndetection:\n  a: b\n").unwrap_err().to_string();
+        assert!(e.contains("looks like a Sigma rule"), "{e}");
+        assert!(RuleSet::parse_yaml("rule: []").is_err());
     }
 
     #[test]

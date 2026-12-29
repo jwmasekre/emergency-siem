@@ -2,6 +2,8 @@
 
 use crate::engine::{Engine, Filter, Histogram, Table, cell};
 use crate::export::{printable, thousands};
+use crate::detect::{self, Report};
+use crate::sigma::{Level, Rules};
 use crate::{query, timeparse};
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -22,6 +24,7 @@ enum Update {
     Hist(u64, Result<Histogram>),
     Fields(u64, Result<Vec<(String, u64)>>),
     Top(u64, String, Result<Table>),
+    Detect(u64, Result<Report>),
 }
 
 /// Overlays, innermost last.
@@ -29,6 +32,8 @@ enum Popup {
     Detail(Vec<(String, String)>, ListState),
     Fields(Option<Vec<(String, u64)>>, ListState),
     Values(String, Option<Table>, ListState),
+    /// Results of the detection rules.
+    Detect(Option<Report>, ListState),
     Help(u16),
 }
 
@@ -42,6 +47,9 @@ enum Focus {
 
 struct App {
     engine: Arc<Engine>,
+    rules: Arc<Rules>,
+    /// Showing only what this detection rule matches: its title, and SQL.
+    rule: Option<(String, String)>,
     tx: mpsc::Sender<Update>,
     rt: tokio::runtime::Handle,
     /// Query, from, to
@@ -64,8 +72,8 @@ struct App {
 
 const PAGE: usize = 200;
 
-pub fn run(engine: Engine) -> Result<()> {
-    let (mut app, rx) = App::new(engine);
+pub fn run(engine: Engine, rules: Rules) -> Result<()> {
+    let (mut app, rx) = App::new(engine, rules);
     let mut term = ratatui::try_init()?; // also restores the terminal on panic
     let r = app.main_loop(&mut term, &rx);
     ratatui::restore();
@@ -92,10 +100,12 @@ fn movement(k: KeyCode) -> Option<isize> {
 }
 
 impl App {
-    fn new(engine: Engine) -> (Self, mpsc::Receiver<Update>) {
+    fn new(engine: Engine, rules: Rules) -> (Self, mpsc::Receiver<Update>) {
         let (tx, rx) = mpsc::channel();
         let mut app = App {
             engine: Arc::new(engine),
+            rules: Arc::new(rules),
+            rule: None,
             tx,
             rt: tokio::runtime::Handle::current(),
             inputs: Default::default(),
@@ -136,7 +146,8 @@ impl App {
 
     fn search(&mut self) {
         let [q, from, to] = &self.inputs;
-        let f = match Filter::new(q, Some(from), Some(to)).and_then(|f| {
+        let f = match Filter::new(q, Some(from), Some(to)).and_then(|mut f| {
+            f.rule = self.rule.as_ref().map(|r| r.1.clone());
             self.engine.refresh()?;
             self.engine.condition(&f).map(|_| f)
         }) {
@@ -202,9 +213,23 @@ impl App {
         });
     }
 
+    fn open_detections(&mut self) {
+        if self.rules.rules.is_empty() {
+            self.error = Some("no detection rules loaded; start with: tui CASE --sigma RULES".into());
+            return;
+        }
+        self.popups.push(Popup::Detect(None, ListState::default().with_selected(Some(0))));
+        // over what's being searched for, but not limited to the rule being shown
+        let f = Filter { rule: None, ..self.filter.clone() };
+        let (e, tx, id, rules) = (self.engine.clone(), self.tx.clone(), self.generation, self.rules.clone());
+        self.side_task(async move {
+            let _ = tx.send(Update::Detect(id, detect::run(&e, &rules, &f, None, |_, _| {}).await));
+        });
+    }
+
     fn update(&mut self, u: Update) {
         let id = match &u {
-            Update::Rows(i, _) | Update::Hist(i, _) | Update::Fields(i, _) | Update::Top(i, _, _) => *i,
+            Update::Rows(i, _) | Update::Hist(i, _) | Update::Fields(i, _) | Update::Top(i, _, _) | Update::Detect(i, _) => *i,
         };
         if id != self.generation {
             return;
@@ -227,6 +252,13 @@ impl App {
                     if let Some(Popup::Fields(slot, _)) = self.popups.last_mut() {
                         let std = ["_host", "_app", "_severity", "_facility", "_msg", "_rule", "_file"];
                         *slot = Some(std.iter().map(|s| (s.to_string(), 0)).chain(r).collect());
+                    }
+                })
+                .err(),
+            Update::Detect(_, r) => r
+                .map(|r| {
+                    if let Some(Popup::Detect(slot, _)) = self.popups.last_mut() {
+                        *slot = Some(r);
                     }
                 })
                 .err(),
@@ -279,10 +311,12 @@ impl App {
             KeyCode::Tab => self.edit(Focus::Query),
             KeyCode::Char('t') => self.edit(Focus::From),
             KeyCode::Char('f') => self.open_fields(),
+            KeyCode::Char('d') => self.open_detections(),
             KeyCode::Char('?') => self.popups.push(Popup::Help(0)),
             KeyCode::Char('r') => self.search(),
             KeyCode::Char('x') => {
                 self.inputs = Default::default();
+                self.rule = None;
                 self.search();
             }
             KeyCode::Char('o') => {
@@ -369,7 +403,22 @@ impl App {
                 Popup::Detail(v, s) => step(s, v.len(), by),
                 Popup::Fields(v, s) => step(s, v.as_ref().map_or(0, Vec::len), by),
                 Popup::Values(_, v, s) => step(s, v.as_ref().map_or(0, |t| t.rows.len()), by),
+                Popup::Detect(v, s) => step(s, v.as_ref().map_or(0, |r| r.hits.len()), by),
                 Popup::Help(n) => *n = n.saturating_add_signed(by.clamp(-20, 20) as i16).min(40),
+            }
+            return;
+        }
+        if let Popup::Detect(r, s) = p {
+            let hit = r.as_ref().and_then(|r| r.hits.get(s.selected()?));
+            if let (KeyCode::Enter, Some(h)) = (k, hit) {
+                match detect::events_of(&self.rules, h.rule, &self.engine.snapshot().columns) {
+                    Ok(sql) => {
+                        self.rule = Some((h.title.clone(), sql));
+                        self.popups.clear();
+                        self.search();
+                    }
+                    Err(e) => self.error = Some(e.to_string()),
+                }
             }
             return;
         }
@@ -461,7 +510,10 @@ impl App {
             })
             .collect();
         let empty = items.is_empty() && !self.loading;
-        let block = Block::bordered().border_style(dim).title(if self.oldest { " oldest first " } else { " newest first " });
+        let mut block = Block::bordered().border_style(dim).title(if self.oldest { " oldest first " } else { " newest first " });
+        if let Some((title, _)) = &self.rule {
+            block = block.title(Span::styled(format!(" detected: {} (x to clear) ", short(title, 80)), Style::new().fg(Color::Yellow)));
+        }
         if empty {
             f.render_widget(Paragraph::new("No events match.").block(block), body);
         } else {
@@ -481,9 +533,10 @@ impl App {
             Some(Popup::Detail(..)) => "+ only this value   - exclude it   t top values   Esc back",
             Some(Popup::Fields(..)) => "Enter top values   Esc back",
             Some(Popup::Values(..)) => "+ only this value   - exclude it   Esc back",
+            Some(Popup::Detect(..)) => "Enter show its events   Esc back",
             Some(Popup::Help(_)) => "Esc back",
             None if self.focus != Focus::Results => "Enter search   Tab next box   Ctrl+U clear   Esc cancel",
-            None => "/ search   t time   f fields   Enter details   o order   x reset   r refresh   ? help   q quit",
+            None => "/ search   t time   f fields   d detections   Enter details   o order   x reset   r refresh   ? help   q quit",
         };
         f.render_widget(Line::styled(hint, dim), keys);
 
@@ -517,6 +570,36 @@ impl App {
                     Paragraph::new(printable(&sel.1)).wrap(Wrap { trim: false }).block(block(format!(" {} ", printable(&sel.0)))),
                     full,
                 );
+            }
+            Popup::Detect(None, _) => {
+                let t = format!("running {} rules…", thousands(self.rules.rules.len() as u64));
+                f.render_widget(Paragraph::new(t).block(block(" Detections ".into())), r)
+            }
+            Popup::Detect(Some(d), s) => {
+                let [list, full] = Layout::vertical([Constraint::Min(5), Constraint::Percentage(40)]).areas(r);
+                let items = d.hits.iter().map(|h| {
+                    let bad = h.level >= Some(Level::High);
+                    ListItem::new(Line::from(vec![
+                        Span::styled(format!("{:<14}", Level::name(h.level)), if bad { Style::new().fg(Color::Red) } else { Style::new() }),
+                        Span::raw(format!("{:>13}  {}", thousands(h.count), short(&h.title, wide.saturating_sub(29)))),
+                    ]))
+                });
+                let title = format!(" Detections: {} of {} rules found something ", d.hits.len(), thousands(d.ran as u64));
+                f.render_stateful_widget(List::new(items).block(block(title)).highlight_style(selected()), list, s);
+                let text = match s.selected().and_then(|i| d.hits.get(i)) {
+                    Some(h) => {
+                        let time = |t: &Option<String>| t.clone().unwrap_or_else(|| "undated".into());
+                        let mut t = vec![format!("{} to {}", time(&h.first), time(&h.last))];
+                        t.extend(h.groups.iter().map(|(g, n)| format!("  {g} ({n})")));
+                        t.extend(h.notes.iter().map(|n| format!("Note: {n}")));
+                        t.push(h.description.clone());
+                        t.extend(h.false_positives.iter().map(|n| format!("False positives: {n}")));
+                        t.push(h.file.clone());
+                        t.iter().flat_map(|l| l.lines()).map(|l| Line::raw(printable(l))).collect()
+                    }
+                    None => vec![Line::raw(format!("Nothing found. {} rules can't apply to this case, {} couldn't be used.", d.not_applicable.len(), d.problems.len()))],
+                };
+                f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }).block(block(" Details ".into())), full);
             }
             Popup::Fields(None, _) | Popup::Values(_, None, _) => {
                 f.render_widget(Paragraph::new("counting…").block(block(" Fields ".into())), r)
@@ -580,7 +663,9 @@ mod tests {
         let d = crate::tests::Dir::new();
         d.write("a.log", crate::tests::lines(0..1000) + "<11>Jul  4 13:00:00 web x: evil \u{1b}[31m\n");
         d.ingest();
-        let (mut app, rx) = App::new(d.engine());
+        let mut rules = Rules { map: crate::sigma::Mapping::load(None).unwrap(), ..Default::default() };
+        rules.add_text("r.yml", "title: Denied things\nlevel: high\ndetection: {s: {action: DENY}, condition: s}");
+        let (mut app, rx) = App::new(d.engine(), rules);
         let mut term = Terminal::new(TestBackend::new(140, 40)).unwrap();
         let mut screen = |app: &mut App, want: &str| {
             for _ in 0..500 {
@@ -627,6 +712,13 @@ mod tests {
         }
         press(&mut app, "+");
         assert!(app.inputs[0].starts_with("action=deny ") && app.popups.is_empty(), "{}", app.inputs[0]);
+        press(&mut app, "x");
+        screen(&mut app, "1,001 events");
+        press(&mut app, "d");
+        screen(&mut app, "Denied things");
+        press(&mut app, "\n");
+        let s = screen(&mut app, " 100 events");
+        assert!(s.contains("detected: Denied things"));
         press(&mut app, "x");
         screen(&mut app, "1,001 events");
         press(&mut app, "/nope=1\n");

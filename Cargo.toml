@@ -1,6 +1,6 @@
 [package]
 name = "emergency-siem"
-version = "0.12.0"
+version = "0.13.0"
 edition = "2024"
 rust-version = "1.90"
 description = "Portable emergency SIEM: bulk-ingest syslog, then search it from a web UI, TUI or CLI"
@@ -9,6 +9,7 @@ repository = "https://github.com/jwmasekre/emergency-siem"
 
 [dependencies]
 ahash = "0.8"
+aho-corasick = "1"
 anyhow = "1"
 async-trait = "0.1"
 axum = "0.8"
@@ -29,6 +30,7 @@ mimalloc = { version = "0.1", default-features = false }
 ratatui = "0.30"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
+serde-saphyr = { version = "3.1", default-features = false, features = ["deserialize"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.11"
 sysinfo = { version = "0.38", default-features = false, features = ["system", "disk"] }

@@ -42,6 +42,8 @@ jobs:
           mkdir logs && echo '<13>Jul  4 12:00:00 host app[1]: user=alice action=deny' > logs/a.log
           "$exe" ingest smoke logs
           "$exe" search smoke 'action=deny' -f raw | grep alice
+          printf 'title: Smoke rule\ndetection:\n  s: {action: DENY}\n  condition: s\n' > rule.yml
+          "$exe" detect smoke rule.yml | grep 'Smoke rule'
           "$exe" generate made --size 20MB --plant needle-123 --plant-count 3
           "$exe" ingest smoke made --index
           test "$("$exe" search smoke 'has needle-123' -f raw | grep -c needle-123)" = 3
@@ -49,7 +51,7 @@ jobs:
         run: |
           python3 .github/third_party.py ${{ matrix.target }} || python .github/third_party.py ${{ matrix.target }}
           mkdir "$PKG"
-          cp target/${{ matrix.target }}/release/${{ matrix.exe }} README.md LICENSE THIRD-PARTY-LICENSES.txt rules.example.toml "$PKG"/
+          cp target/${{ matrix.target }}/release/${{ matrix.exe }} README.md LICENSE THIRD-PARTY-LICENSES.txt rules.example.toml sigma-map.example.yml "$PKG"/
           if [ "$RUNNER_OS" = Windows ]; then 7z a "$PKG.zip" "$PKG"; else tar czf "$PKG.tar.gz" "$PKG"; fi
         env:
           PKG: emergency-siem-${{ matrix.name }}

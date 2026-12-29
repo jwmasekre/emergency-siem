@@ -247,6 +247,10 @@ fn need(e: &Expr) -> Need {
                 Some((bits, width, len)) => Need::Addr(Target::net(bits, width, len)),
                 None => Need::Anything,
             },
+            ("like_any", [col, v]) if is_text_column(col) => match text(v).map(crate::like::patterns) {
+                Some(Ok(p)) => Need::any(p.iter().map(|p| like(p))),
+                _ => Need::Anything,
+            },
             _ => Need::Anything,
         },
         _ => Need::Anything,

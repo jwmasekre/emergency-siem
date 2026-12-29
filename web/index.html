@@ -19,7 +19,7 @@
 }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--page); color: var(--text); font: 13px/1.45 system-ui, "Segoe UI", sans-serif; }
-button, input, textarea { font: inherit; color: inherit; }
+button, input, textarea, select { font: inherit; color: inherit; }
 button { background: var(--surface); border: 1px solid var(--line); border-radius: 5px; padding: 5px 11px; cursor: pointer; }
 button:hover { background: var(--raised); }
 button.primary { background: #1b64be; border-color: #1b64be; color: #fff; }
@@ -76,6 +76,11 @@ td { padding: 3px 10px; border-bottom: 1px solid var(--line); vertical-align: to
 textarea { width: 100%; min-height: 110px; resize: vertical; }
 #out td { white-space: pre-wrap; word-break: break-word; max-width: 640px; }
 #help { white-space: pre-wrap; padding: 12px; margin: 0 0 12px; }
+select { background: var(--surface); border: 1px solid var(--line); border-radius: 5px; padding: 5px 7px; }
+.hit { display: grid; grid-template-columns: 110px minmax(0,1fr) auto; gap: 2px 12px; padding: 10px 12px; margin-bottom: 8px; align-items: start; }
+.hit > div { grid-column: 2; overflow-wrap: anywhere; } .hit > button { grid-column: 3; grid-row: 1 / span 2; }
+.hit .lv { grid-row: 1; } .hit pre { white-space: pre-wrap; margin: 4px 0; font: inherit; }
+@media (max-width: 800px) { header { flex-wrap: wrap; gap: 6px 12px; } .hit { grid-template-columns: minmax(0,1fr) auto; } .hit > div { grid-column: 1 / -1; } .hit > button { grid-column: 2; grid-row: 1; } }
 summary { cursor: pointer; color: var(--muted); }
 </style>
 </head>
@@ -84,6 +89,7 @@ summary { cursor: pointer; color: var(--muted); }
   <strong>emergency-siem</strong>
   <nav role="tablist">
     <button role="tab" data-tab="search">Events</button>
+    <button role="tab" data-tab="detect">Detections</button>
     <button role="tab" data-tab="sql">SQL</button>
     <button role="tab" data-tab="sources">Sources</button>
   </nav>
@@ -100,6 +106,8 @@ summary { cursor: pointer; color: var(--muted); }
       <button type="button" id="clear">Clear</button>
       <button type="button" id="helpbtn" aria-expanded="false">Syntax</button>
     </form>
+    <div id="rulebar" class="panel bar" style="padding:6px 12px;margin-top:8px" hidden><span class="muted">Only events detected by</span>
+      <strong id="rulename"></strong><button type="button" id="ruleoff">Show all events</button></div>
     <div id="status" class="muted" role="status"></div>
     <pre id="help" class="panel mono" hidden></pre>
     <div id="chart" class="panel">
@@ -129,6 +137,20 @@ summary { cursor: pointer; color: var(--muted); }
       </div>
     </div>
   </section>
+  <section id="detect" hidden>
+    <p class="muted">Checks this case against Sigma rules, which describe signs of known attacks. Add rule files here, or start with
+      <code>serve CASE --sigma RULES</code> to load whole folders.</p>
+    <div class="bar">
+      <button class="primary" id="detrun">Run rules</button>
+      <label>At least <select id="detlevel"><option value="">any level</option><option>low</option><option>medium</option><option>high</option><option>critical</option></select></label>
+      <label><input type="checkbox" id="detscope"> Only within the current search</label>
+      <span style="flex:1"></span>
+      <button id="detadd">Add rule files…</button><input type="file" id="detfiles" accept=".yml,.yaml" multiple hidden>
+    </div>
+    <div id="detstatus" class="muted" role="status" style="margin:8px 0;white-space:pre-wrap"></div>
+    <div id="dethits"></div>
+    <details id="detskip" hidden><summary></summary><div class="panel scroll" style="max-height:360px;margin-top:8px"></div></details>
+  </section>
   <section id="sql" hidden>
     <p class="muted">Read-only SQL over the <code>events</code> table. Names are case-sensitive; put odd ones in "double quotes".
       <code>cidr_match(src, '10.0.0.0/8')</code> tests IP ranges. Ctrl+Enter runs.</p>
@@ -152,7 +174,7 @@ const el = (tag, cls, ...kids) => { const e = document.createElement(tag); if (c
 const fmt = n => Number(n).toLocaleString("en-US");
 const compact = n => n < 10000 ? fmt(n) : Intl.NumberFormat("en-US", { notation: "compact" }).format(n);
 const time = us => new Date(us / 1000).toISOString().replace("T", " ").slice(0, 19);
-let state = { q: "", from: "", to: "", oldest: false }, abort, shown = 0, lastSql = "", info;
+let state = { q: "", from: "", to: "", oldest: false, rule: "" }, abort, shown = 0, lastSql = "", info;
 const PAGE = 100;
 
 async function api(path, body, signal) {
@@ -171,9 +193,12 @@ function go(push = true) {
   if (push) history.pushState(null, "", "#" + new URLSearchParams(Object.entries(state).filter(([, v]) => v)));
   run();
 }
+const ruleNames = {};
+const asked = () => ({ ...state, rule: state.rule === "" ? null : +state.rule });
 async function run() {
   abort?.abort(); // dropping the request cancels the query on the server too
-  const { signal } = abort = new AbortController(), body = { ...state }, t0 = performance.now();
+  $("rulebar").hidden = state.rule === ""; $("rulename").textContent = ruleNames[state.rule] ?? `rule ${+state.rule + 1}`;
+  const { signal } = abort = new AbortController(), body = asked(), t0 = performance.now();
   $("status").className = "muted"; $("status").textContent = "Searching…";
   const fail = e => { if (e.name !== "AbortError") { $("status").className = "error"; $("status").textContent = e.message; } };
   try {
@@ -232,7 +257,7 @@ function renderFields() {
       if (box.firstChild) { box.replaceChildren(); b.setAttribute("aria-expanded", false); return; }
       b.setAttribute("aria-expanded", true); box.replaceChildren(el("div", "values muted", "Counting…"));
       try {
-        const t = await api("top", { ...state, fields: [f], limit: 10 }, abort?.signal), max = t.rows[0]?.[1] || 1;
+        const t = await api("top", { ...asked(), fields: [f], limit: 10 }, abort?.signal), max = t.rows[0]?.[1] || 1;
         box.replaceChildren(el("div", "values", ...t.rows.map(([v, n]) => {
           const bar = el("i"); bar.style.width = n / max * 100 + "%";
           const name = el("span", "mono", v === "" ? "(empty)" : String(v)); name.title = String(v);
@@ -299,6 +324,47 @@ function table(cols, rows) {
     el("tbody", "", ...rows.map(r => el("tr", "", ...r.map(c => el("td", typeof c === "number" ? "num" : "", c === null ? "" : String(c)))))));
 }
 
+// ---- detections
+let detAbort;
+async function runRules() {
+  detAbort?.abort(); detAbort = new AbortController();
+  const s = $("detstatus"), t0 = performance.now(), scoped = $("detscope").checked;
+  s.className = "muted"; s.textContent = "Running…"; $("dethits").replaceChildren(); $("detskip").hidden = true;
+  read();
+  try {
+    const r = await api("detect", { ...(scoped ? { q: state.q, from: state.from, to: state.to } : {}), level: $("detlevel").value || null }, detAbort.signal);
+    s.textContent = `${fmt(r.hits.length)} of ${fmt(r.ran)} rules found something, in ${((performance.now() - t0) / 1000).toFixed(1)}s.`;
+    $("dethits").replaceChildren(...r.hits.map(h => {
+      ruleNames[h.rule] = h.title;
+      const bad = h.level === "high" || h.level === "critical", show = el("button", "", "Show events");
+      show.onclick = () => { state = { ...(scoped ? state : { q: "", from: "", to: "", oldest: false }), rule: String(h.rule) }; tab("search"); go(); };
+      const more = el("details", "", el("summary", "", "About this rule"), el("pre", "", h.description), ...h.false_positives.map(f => el("div", "", "False positives: " + f)),
+        el("div", "muted mono", [h.file, h.id, ...h.tags].filter(x => x).join("  ")));
+      return el("div", "panel hit", el("span", "lv" + (bad ? " sev" : ""), (bad ? "▲ " : "") + (h.level ?? "no level")), el("strong", "", h.title), show,
+        el("div", "", `${fmt(h.count)} ${h.correlation ? "alert" : "event"}${h.count === 1 ? "" : "s"}, ` + (h.first ? `${h.first} to ${h.last}` : "undated")),
+        ...h.groups.map(([g, n]) => el("div", "mono", g + (n > 1 ? ` (${fmt(n)} times)` : ""))),
+        ...h.notes.map(n => el("div", "muted", "Note: " + n)), el("div", "", more));
+    }));
+    const skip = [...r.problems.map(([f, w]) => ["couldn't be used", f, w]), ...r.not_applicable.map(([t, w]) => ["can't apply here", t, w])];
+    $("detskip").hidden = !skip.length;
+    $("detskip").firstChild.textContent = `${fmt(skip.length)} rules weren't run`;
+    $("detskip").lastChild.replaceChildren(table(["", "Rule", "Why"], skip));
+  } catch (e) { if (e.name !== "AbortError") { s.className = "error"; s.textContent = e.message; } }
+}
+$("detrun").onclick = runRules;
+$("detadd").onclick = () => $("detfiles").click();
+$("detfiles").onchange = async () => {
+  const s = $("detstatus"), files = [...$("detfiles").files];
+  try {
+    const r = await api("rules", await Promise.all(files.map(async f => ({ name: f.name, text: await f.text() }))));
+    s.className = r.added ? "muted" : "error";
+    s.textContent = [`Added ${fmt(r.added)} rules; ${fmt(r.rules)} loaded.`, ...r.problems.slice(0, 10).map(([f, w]) => `${f}: ${w}`)].join("\n");
+  } catch (e) { s.className = "error"; s.textContent = e.message; }
+  $("detfiles").value = "";
+  loadInfo();
+};
+$("ruleoff").onclick = () => { read(); state.rule = ""; go(); };
+
 // ---- sql and export
 let sqlAbort;
 async function runSql() {
@@ -316,7 +382,7 @@ $("sqltext").onkeydown = e => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey
 $("sqlcsv").onclick = () => download({ sql: $("sqltext").value, format: "csv" });
 $("fromsearch").onclick = () => { $("sqltext").value = lastSql.replace(/ (FROM|WHERE|ORDER BY|LIMIT) /g, "\n$1 "); };
 document.querySelectorAll("[data-export]").forEach(b => b.onclick = () => {
-  download(Object.fromEntries(Object.entries({ q: state.q, from: state.from, to: state.to, format: b.dataset.export }).filter(([, v]) => v)));
+  download(Object.fromEntries(Object.entries({ q: state.q, from: state.from, to: state.to, rule: state.rule, format: b.dataset.export }).filter(([, v]) => v)));
 });
 
 // ---- chrome
@@ -328,6 +394,7 @@ document.querySelectorAll("[data-tab]").forEach(b => b.onclick = () => tab(b.dat
 async function loadInfo() {
   info = await api("info");
   $("case").textContent = info.case; $("case").title = info.case;
+  $("detrun").textContent = `Run ${fmt(info.rules)} rule${info.rules === 1 ? "" : "s"}`; $("detrun").disabled = !info.rules;
   $("stats").textContent = `${fmt(info.events)} events`; $("help").textContent = info.help;
   $("srcinfo").textContent = `${fmt(info.sources.length)} files, ${info.min_time ?? "?"} to ${info.max_time ?? "?"} UTC. ${fmt(info.undated)} events have no timestamp. Parsed as: ` +
     Object.entries(info.parsers).map(([k, v]) => `${k} (${fmt(v)})`).join(", ");
@@ -335,18 +402,18 @@ async function loadInfo() {
     info.sources.map(s => [s.path, s.events, s.size, s.sha256, s.ingested, s.timezone, s.error])));
 }
 $("form").onsubmit = e => { e.preventDefault(); read(); go(); };
-$("clear").onclick = () => { state = { q: "", from: "", to: "", oldest: false }; go(); };
+$("clear").onclick = () => { state = { q: "", from: "", to: "", oldest: false, rule: "" }; go(); };
 $("order").onclick = () => { read(); state.oldest = !state.oldest; go(); };
 $("helpbtn").onclick = () => { $("help").hidden = !$("help").hidden; $("helpbtn").setAttribute("aria-expanded", !$("help").hidden); };
 $("more").onclick = async () => {
   $("more").disabled = true;
-  try { append((await api("search", { ...state, limit: PAGE, offset: shown }, abort.signal)).rows); }
+  try { append((await api("search", { ...asked(), limit: PAGE, offset: shown }, abort.signal)).rows); }
   catch (e) { if (e.name !== "AbortError") { $("status").className = "error"; $("status").textContent = e.message; } }
   $("more").disabled = false;
 };
 function fromHash() {
   const p = new URLSearchParams(location.hash.slice(1));
-  state = { q: p.get("q") || "", from: p.get("from") || "", to: p.get("to") || "", oldest: p.get("oldest") === "true" };
+  state = { q: p.get("q") || "", from: p.get("from") || "", to: p.get("to") || "", oldest: p.get("oldest") === "true", rule: /^\d+$/.test(p.get("rule")) ? p.get("rule") : "" };
 }
 onpopstate = () => { fromHash(); go(false); };
 tab("search"); fromHash();

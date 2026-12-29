@@ -3,6 +3,9 @@
 #   emergency-siem rules test my-rules.toml weird.log     # try rules on a few lines
 #   emergency-siem ingest CASE weird.log --rules my-rules.toml
 #
+# The same settings work in YAML, in a file ending in .yml: a list called `rules`.
+# (Sigma rules are something else: they look for threats after ingesting. See `detect`.)
+#
 # Rules are tried in order and the first match wins. Lines no rule matches fall
 # back to the built-in parser. By default a rule sees the text AFTER any syslog
 # header (timestamp, host, tag); use scope = "line" to match the whole line.

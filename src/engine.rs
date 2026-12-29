@@ -2,6 +2,7 @@
 
 use crate::case::{BUILTIN, Case, Commit};
 use crate::index::Matcher;
+use crate::like::LikeAny;
 use crate::query::{self, ident};
 use crate::scan::Events;
 use crate::timeparse;
@@ -69,6 +70,8 @@ pub struct Filter {
     pub q: String,
     pub from: Option<i64>,
     pub to: Option<i64>,
+    /// A detection rule, already turned into SQL. Never taken from outside as it is.
+    pub rule: Option<String>,
 }
 
 impl Filter {
@@ -79,7 +82,7 @@ impl Filter {
                 .ok_or_else(|| anyhow!("can't read '{s}' as a time; try \"2026-07-04 12:55\"")),
             None => Ok(None),
         };
-        Ok(Self { q: q.to_string(), from: time(from)?, to: time(to)? })
+        Ok(Self { q: q.to_string(), from: time(from)?, to: time(to)?, rule: None })
     }
 }
 
@@ -130,6 +133,13 @@ impl Engine {
             Volatility::Immutable,
             Arc::new(has_term),
         ));
+        ctx.register_udf(create_udf(
+            "like_any",
+            vec![DataType::Utf8View, DataType::Utf8],
+            DataType::Boolean,
+            Volatility::Immutable,
+            Arc::new(like_any),
+        ));
         let snap = load(&case, &ctx)?;
         let first_window = std::thread::available_parallelism().map_or(8, |n| n.get()).max(8) * 2;
         Ok(Self { case, ctx, snap: RwLock::new(Arc::new(snap)), first_window })
@@ -149,7 +159,11 @@ impl Engine {
     }
 
     pub fn condition(&self, f: &Filter) -> Result<String> {
-        query::compile(&f.q, f.from, f.to, &self.snapshot().columns)
+        let c = query::compile(&f.q, f.from, f.to, &self.snapshot().columns)?;
+        Ok(match &f.rule {
+            Some(r) => format!("{c} AND ({r})"),
+            None => c,
+        })
     }
 
     /// Start read-only SQL. DDL, DML (including COPY) and SET are refused by the planner.
@@ -355,7 +369,7 @@ impl Engine {
     /// How many matching events carry each extracted field, most common first.
     pub async fn fields(&self, f: &Filter) -> Result<Vec<(String, u64)>> {
         let snap = self.snapshot();
-        if f.q.trim().is_empty() && f.from.is_none() && f.to.is_none() {
+        if f.rule.is_none() && f.q.trim().is_empty() && f.from.is_none() && f.to.is_none() {
             return Ok(snap.field_counts.clone()); // counted at ingest
         }
         if snap.field_counts.is_empty() {
@@ -581,6 +595,14 @@ fn has_term(args: &[ColumnarValue]) -> datafusion::error::Result<ColumnarValue> 
     let phrase = constant(args, "has_term: the phrase must be a constant")?;
     let phrase = Matcher::new(phrase).map_err(|e| DataFusionError::Plan(e.to_string()))?;
     test_each(&args[0], |v| phrase.is_match(v))
+}
+
+// ---------------------------------------------------------------- like_any(text, '["%a%", ...]')
+
+fn like_any(args: &[ColumnarValue]) -> datafusion::error::Result<ColumnarValue> {
+    let list = constant(args, "like_any: the patterns must be a constant")?;
+    let list = LikeAny::get(list).map_err(|e| DataFusionError::Plan(e.to_string()))?;
+    test_each(&args[0], |v| list.is_match(v))
 }
 
 fn constant<'a>(args: &'a [ColumnarValue], or: &str) -> datafusion::error::Result<&'a str> {

@@ -1,0 +1,96 @@
+# How Sigma's names correspond to this case's fields and events.
+#
+#   emergency-siem rules sigma-map > my-map.yml        # this file, which is also the default
+#   emergency-siem detect CASE rules/ --map my-map.yml
+#
+# Your file adds to these defaults, so it only needs what's different. `fields CASE` lists the
+# fields a case has.
+
+# Sigma field: the field, or several to look in, whichever of them the case has.
+# A field of exactly the same name (in any case) is always looked in too.
+fields:
+  # Windows
+  EventID: [winlog.event_id, event_id, EventCode]
+  Channel: [winlog.channel, EventLog]
+  Provider_Name: [winlog.provider_name, SourceName, ProviderName, Source, _app]
+  Computer: [ComputerName, winlog.computer_name, _host]
+  Image: [NewProcessName, ProcessName]
+  ParentImage: [ParentProcessName, CreatorProcessName]
+  CommandLine: [ProcessCommandLine]
+  User: [SubjectUserName]
+  LogonId: [SubjectLogonId]
+  TargetObject: [ObjectName]
+  Details: [NewValue]
+  # Firewalls
+  src_ip: [srcip, SRC, SourceIp, client_ip]
+  dst_ip: [dstip, DST, DestinationIp]
+  src_port: [srcport, SPT, SourcePort]
+  dst_port: [dstport, DPT, DestinationPort]
+  SourceIp: [src_ip, IpAddress]
+  DestinationIp: [dst_ip]
+  SourcePort: [src_port, IpPort]
+  DestinationPort: [dst_port]
+  # Web servers and proxies
+  c-ip: [src_ip, src, client_ip]
+  c-uri: [url, uri, request, arg]
+  c-uri-query: [cs-uri-query, query, url]
+  cs-uri-query: [c-uri-query, query, url]
+  cs-uri-stem: [c-uri-stem, url, uri]
+  cs-method: [method, request_method]
+  cs-host: [dstname, http_host]
+  cs-username: [user, usr]
+  cs-user-agent: [agent, user_agent, http_user_agent]
+  c-useragent: [agent, user_agent, http_user_agent]
+  cs-referer: [referer, referrer, http_referer]
+  sc-status: [status, code]
+
+# Collectors that put fields under a prefix: Image is also looked for as winlog.event_data.Image
+prefixes: [winlog.event_data., win.eventdata., win.system., EventData., Event.EventData., Event.System.]
+
+# Which events a rule's `logsource` means. The most specific entry that fits a rule is used.
+# `where` is written like a Sigma selection: a map means all of them, a list of maps means any.
+# If nothing here fits, the rule is tried on every event, and its result says so.
+logsources:
+  - { product: windows, where: { EventID|exists: true } }
+  - { product: windows, service: security, where: [{ Channel: Security }, { Channel: null, EventID|exists: true }] }
+  - { product: windows, service: system, where: [{ Channel: System }, { Channel: null, EventID|exists: true }] }
+  - { product: windows, service: application, where: [{ Channel: Application }, { Channel: null, EventID|exists: true }] }
+  - { product: windows, service: powershell, where: { Channel|contains: PowerShell/Operational } }
+  - { product: windows, service: sysmon, where: { Channel|contains: Sysmon } }
+  - { product: windows, category: process_creation, where: [{ EventID: 4688 }, { EventID: 1, Channel|contains: Sysmon }, { EventID: 1, Channel: null }] }
+  # Sysmon. Other logs use the same small numbers, so insist on the channel.
+  - { product: windows, category: file_change, where: { EventID: 2, Channel|contains: Sysmon } }
+  - { product: windows, category: network_connection, where: { EventID: 3, Channel|contains: Sysmon } }
+  - { product: windows, category: driver_load, where: { EventID: 6, Channel|contains: Sysmon } }
+  - { product: windows, category: image_load, where: { EventID: 7, Channel|contains: Sysmon } }
+  - { product: windows, category: create_remote_thread, where: { EventID: 8, Channel|contains: Sysmon } }
+  - { product: windows, category: raw_access_thread, where: { EventID: 9, Channel|contains: Sysmon } }
+  - { product: windows, category: process_access, where: { EventID: 10, Channel|contains: Sysmon } }
+  - { product: windows, category: file_event, where: { EventID: 11, Channel|contains: Sysmon } }
+  - { product: windows, category: registry_add, where: { EventID: 12, Channel|contains: Sysmon } }
+  - { product: windows, category: registry_delete, where: { EventID: 12, Channel|contains: Sysmon } }
+  - { product: windows, category: registry_set, where: { EventID: 13, Channel|contains: Sysmon } }
+  - { product: windows, category: registry_rename, where: { EventID: 14, Channel|contains: Sysmon } }
+  - { product: windows, category: registry_event, where: { EventID: [12, 13, 14], Channel|contains: Sysmon } }
+  - { product: windows, category: create_stream_hash, where: { EventID: 15, Channel|contains: Sysmon } }
+  - { product: windows, category: pipe_created, where: { EventID: [17, 18], Channel|contains: Sysmon } }
+  - { product: windows, category: wmi_event, where: { EventID: [19, 20, 21], Channel|contains: Sysmon } }
+  - { product: windows, category: dns_query, where: { EventID: 22, Channel|contains: Sysmon } }
+  - { product: windows, category: file_delete, where: { EventID: [23, 26], Channel|contains: Sysmon } }
+  - { product: windows, category: ps_module, where: { EventID: 4103 } }
+  - { product: windows, category: ps_script, where: { EventID: 4104 } }
+  - { product: windows, category: ps_classic_start, where: { EventID: 400 } }
+  # Linux
+  - { product: linux, service: sshd, where: { _app: sshd } }
+  - { product: linux, service: sudo, where: { _app: sudo } }
+  - { product: linux, service: cron, where: { _app: [cron, crond, anacron] } }
+  - { product: linux, service: auth, where: { _facility: [auth, authpriv] } }
+  - { product: linux, service: auditd, where: [{ _app: [auditd, audispd, audisp-syslog] }, { _raw|contains: "msg=audit(" }] }
+  - { product: linux, service: clamav, where: { _app|contains: clam } }
+  - { product: linux, service: vsftpd, where: { _app: vsftpd } }
+  # Appliances. Cisco messages carry a code such as %SYS-5-CONFIG_I or %ASA-6-302013
+  - { product: cisco, where: [{ _raw|re: '%[A-Z0-9_]+(-[A-Z0-9_]+)*-[0-7]-[A-Z0-9_]+' }, { _raw|contains: CISE_ }] }
+  - { product: fortigate, where: [{ devid|startswith: [FG, FW, FOS] }, { logid|exists: true, devid: null }] }
+
+# Lists for rules that contain placeholders such as `User|expand: "%Administrators%"`
+placeholders: {}

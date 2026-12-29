@@ -42,6 +42,17 @@ emergency-siem rules test my.toml weird.log       # see how lines would parse
 emergency-siem ingest mycase weird.log --rules my.toml
 ```
 
+The file can be YAML instead, if its name ends in `.yml` or `.yaml`. The settings are the same:
+
+```yaml
+rules:
+  - name: acme-app
+    scope: line
+    delimiter: "|"
+    columns: [_time, _severity, user, src, _msg]
+    time_format: "%d.%m.%Y %H:%M:%S"
+```
+
 ### Index (optional)
 
 ```
@@ -83,6 +94,47 @@ Addresses match in any spelling: `2001:db8::1` finds `2001:0DB8:0:0:0:0:0:1`, an
 `00-11-22-33-44-55`. Put quotes around an address to search for exactly that text instead.
 
 `!=` and `-` also keep events that lack the field. Add `usr=*` to require it.
+
+## Detections (Sigma rules)
+
+[Sigma](https://sigmahq.io) rules describe signs of known attacks, and thousands are published. Download a set
+beforehand (the .zip from [SigmaHQ](https://github.com/SigmaHQ/sigma/releases) works as it is) and run it offline:
+
+```
+emergency-siem detect mycase sigma_core.zip my-rules/ --level medium
+emergency-siem search mycase --sigma my-rules/bad.yml      # the events behind a result; also works with top, hist, fields
+emergency-siem serve  mycase --sigma sigma_core.zip        # adds them to the Detections tab (`tui` too: press d)
+```
+
+* **A quiet result isn't an all-clear.** Most published rules need Windows, Sysmon or cloud logs, and rules for
+  fields or log types your case doesn't have are left out. `--why` lists them with the reason.
+* Rules use Sigma's own names (`src_ip`, `CommandLine`...). Common ones are matched to what logs call them; for the
+  rest, adapt the output of `rules sigma-map` and pass it with `--map` (`--sigma-map` for the other commands).
+* If the map doesn't say which events a rule is meant for, it's tried on all of them and the result carries a note.
+  Expect false positives from those.
+* Correlation rules of type `event_count`, `value_count`, `temporal` and `temporal_ordered` work, for things like
+  "10 failed logins from one address in 5 minutes":
+
+```yaml
+title: Failed SSH login
+name: ssh_fail
+logsource: { product: linux, service: sshd }
+detection:
+  failed: ["Failed password"]
+  condition: failed
+---
+title: SSH password guessing
+level: high
+correlation:
+  type: event_count
+  rules: [ssh_fail]
+  group-by: [_host]
+  timespan: 5m
+  condition: { gte: 10 }
+```
+
+Not supported: the old `| count()` conditions, regular expressions with lookaround, and Sigma filters. Rules
+that use them are reported, not skipped silently.
 
 ## Commands
 
@@ -140,6 +192,7 @@ ranges, not real hosts. It refuses to fill the disk or overwrite files.
 | `src/ingest.rs` `case.rs` | files to Parquet segments, and the on-disk format |
 | `src/addr.rs` | finding addresses in text |
 | `src/index.rs` `scan.rs` | the optional term index, and using it to skip data |
+| `src/sigma.rs` `detect.rs` `like.rs` | Sigma rules to SQL, running them, and matching many patterns at once |
 | `src/generate.rs` | synthetic logs |
 | `src/query.rs` `engine.rs` | search language to SQL, and execution (DataFusion) |
 | `src/main.rs` `tui.rs` `web.rs` `web/index.html` | the three interfaces |
