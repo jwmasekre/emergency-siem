@@ -1,0 +1,52 @@
+# Parsing rules for formats the built-in parser doesn't recognise.
+#
+#   syslog_parser rules test my-rules.toml weird.log     # try rules on a few lines
+#   syslog_parser ingest CASE weird.log --rules my-rules.toml
+#
+# Rules are tried in order and the first match wins. Lines no rule matches fall
+# back to the built-in parser. By default a rule sees the text AFTER any syslog
+# header (timestamp, host, tag); use scope = "line" to match the whole line.
+#
+# Each rule needs exactly one of:
+#   regex     = '...'            named groups (?<field>...) become fields
+#   delimiter = ","  + columns   split into columns; "-" skips a column
+#   json      = true             flatten a JSON object to dotted names
+#   kv        = true             key=value pairs, even just one
+#
+# Optional:
+#   files       = "vpn-*.log"    only for matching file names
+#   contains    = "text"         quick literal check; makes big ingests faster
+#   scope       = "line"
+#   kv_from     = "field"        also extract key=value pairs from this field
+#   time_format = "%d.%m.%Y %H:%M:%S"   strftime; default "auto"; or "epoch"
+#   timezone    = "America/Chicago"     for times without an offset
+#   rename      = { old = "new" }
+#   set         = { vendor = "acme" }
+#
+# These names fill the standard columns:
+#   _time  _host  _app  _pid  _severity  _msg
+
+# Cisco ASA:  %ASA-6-302013: Built outbound TCP connection ...
+[[rule]]
+name = "cisco-asa"
+contains = "%ASA-"
+regex = '%ASA-(?<_severity>\d)-(?<message_id>\d+): (?<_msg>.*)$'
+set = { vendor = "cisco" }
+
+# Pipe-delimited application log:
+#   04.07.2026 12:55:02|WARN|jsmith|10.0.0.5|Login failed
+[[rule]]
+name = "acme-app"
+files = "acme*.log"
+scope = "line"
+delimiter = "|"
+columns = ["_time", "_severity", "user", "src", "_msg"]
+time_format = "%d.%m.%Y %H:%M:%S"
+timezone = "America/Chicago"
+
+# Web server access log (common/combined)
+[[rule]]
+name = "access-log"
+contains = "HTTP/"
+scope = "line"
+regex = '^(?<src>\S+) \S+ (?<user>\S+) \[(?<_time>[^\]]+)\] "(?<method>[A-Z]+) (?<url>\S+) [^"]*" (?<status>\d+) (?<bytes>\S+)(?: "(?<referer>[^"]*)" "(?<agent>[^"]*)")?'

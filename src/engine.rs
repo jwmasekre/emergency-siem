@@ -1,0 +1,445 @@
+//! Query engine over a case. All interfaces go through here.
+
+use crate::case::{BUILTIN, Case, Commit};
+use crate::query::{self, ident};
+use crate::timeparse;
+use anyhow::{Context, Result, anyhow, bail};
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanBuilder, RecordBatch, StringViewArray};
+use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef, TimeUnit, TimestampMicrosecondType};
+use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
+use datafusion::common::ScalarValue;
+use datafusion::datasource::empty::EmptyTable;
+use datafusion::datasource::file_format::parquet::ParquetFormat;
+use datafusion::datasource::listing::{ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl};
+use datafusion::error::DataFusionError;
+use datafusion::execution::context::SQLOptions;
+use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+use datafusion::logical_expr::{ColumnarValue, Volatility, create_udf};
+use datafusion::prelude::{SessionConfig, SessionContext};
+use futures::{Stream, StreamExt};
+use serde::Serialize;
+use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
+use std::net::IpAddr;
+use std::sync::{Arc, RwLock};
+
+/// What the case held when the table was last registered.
+pub struct Snapshot {
+    pub commits: Vec<Commit>,
+    /// Built-in columns, then extracted fields, most common first.
+    pub columns: Vec<String>,
+    pub field_counts: Vec<(String, u64)>,
+    pub parsers: BTreeMap<String, u64>,
+    pub events: u64,
+    pub undated: u64,
+    pub min_time: Option<i64>,
+    pub max_time: Option<i64>,
+}
+
+pub struct Engine {
+    pub case: Case,
+    ctx: SessionContext,
+    snap: RwLock<Arc<Snapshot>>,
+}
+
+/// A search and its time range, as every interface passes it in.
+#[derive(Clone, Default, Debug)]
+pub struct Filter {
+    pub q: String,
+    pub from: Option<i64>,
+    pub to: Option<i64>,
+}
+
+impl Filter {
+    pub fn new(q: &str, from: Option<&str>, to: Option<&str>) -> Result<Self> {
+        let time = |s: Option<&str>| match s.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => timeparse::user_input(s)
+                .map(Some)
+                .ok_or_else(|| anyhow!("can't read '{s}' as a time; try \"2026-07-04 12:55\"")),
+            None => Ok(None),
+        };
+        Ok(Self { q: q.to_string(), from: time(from)?, to: time(to)? })
+    }
+}
+
+#[derive(Serialize)]
+pub struct Table {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<Value>>,
+    /// More rows existed than were returned.
+    pub truncated: bool,
+}
+
+#[derive(Serialize)]
+pub struct Histogram {
+    pub bucket_us: i64,
+    pub start: i64,
+    pub counts: Vec<u64>,
+    pub total: u64,
+    pub undated: u64,
+}
+
+impl Engine {
+    pub fn open(case: Case) -> Result<Self> {
+        let mut sys = sysinfo::System::new();
+        sys.refresh_memory();
+        let spill = case.dir.join("tmp"); // keep evidence out of the system temp folder
+        std::fs::create_dir_all(&spill)?;
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_limit((sys.total_memory() / 2) as usize, 1.0)
+            .with_temp_file_path(spill)
+            .build_arc()?;
+        let mut cfg = SessionConfig::new().with_information_schema(true);
+        let o = cfg.options_mut();
+        o.sql_parser.enable_ident_normalization = false; // field names are case-sensitive
+        o.execution.parquet.pushdown_filters = true;
+        o.execution.parquet.reorder_filters = true;
+        let ctx = SessionContext::new_with_config_rt(cfg, runtime);
+        ctx.register_udf(create_udf(
+            "cidr_match",
+            vec![DataType::Utf8View, DataType::Utf8],
+            DataType::Boolean,
+            Volatility::Immutable,
+            Arc::new(cidr_match),
+        ));
+        let snap = load(&case, &ctx)?;
+        Ok(Self { case, ctx, snap: RwLock::new(Arc::new(snap)) })
+    }
+
+    pub fn snapshot(&self) -> Arc<Snapshot> {
+        self.snap.read().unwrap().clone()
+    }
+
+    /// Pick up anything ingested since we last looked.
+    pub fn refresh(&self) -> Result<()> {
+        if self.case.commit_count()? != self.snapshot().commits.len() {
+            let mut guard = self.snap.write().unwrap();
+            *guard = Arc::new(load(&self.case, &self.ctx)?);
+        }
+        Ok(())
+    }
+
+    pub fn condition(&self, f: &Filter) -> Result<String> {
+        query::compile(&f.q, f.from, f.to, &self.snapshot().columns)
+    }
+
+    /// Start read-only SQL. DDL, DML (including COPY) and SET are refused by the planner.
+    pub async fn open_stream(&self, sql: &str) -> Result<(SchemaRef, impl Stream<Item = Result<RecordBatch>> + Send + Unpin + use<>)> {
+        let opts = SQLOptions::new().with_allow_ddl(false).with_allow_dml(false).with_allow_statements(false);
+        let df = self.ctx.sql_with_options(sql, opts).await.map_err(tidy)?;
+        let schema: SchemaRef = Arc::new(df.schema().as_arrow().clone());
+        let s = df.execute_stream().await.map_err(tidy)?;
+        Ok((schema, s.map(|b| b.map_err(tidy))))
+    }
+
+    pub async fn sql(&self, sql: &str, limit: usize) -> Result<Table> {
+        let (schema, mut stream) = self.open_stream(sql).await?;
+        let columns = schema.fields().iter().map(|f| f.name().clone()).collect();
+        let mut t = Table { columns, rows: vec![], truncated: false };
+        while let Some(b) = stream.next().await {
+            let b = b?;
+            let take = b.num_rows().min(limit - t.rows.len());
+            t.rows.extend(rows(&b.slice(0, take))?);
+            if take < b.num_rows() {
+                t.truncated = true;
+                break;
+            }
+        }
+        Ok(t)
+    }
+
+    pub fn search_sql(&self, f: &Filter, fields: &[String], limit: Option<usize>, offset: usize, oldest: bool) -> Result<String> {
+        let snap = self.snapshot();
+        let cols = if fields.is_empty() {
+            "*".to_string()
+        } else {
+            let v = fields.iter().map(|x| query::resolve(x, &snap.columns).map(ident)).collect::<Result<Vec<_>>>()?;
+            v.join(", ")
+        };
+        let dir = if oldest { "ASC" } else { "DESC" };
+        let mut sql = format!(
+            "SELECT {cols} FROM events WHERE {} ORDER BY \"_time\" {dir} NULLS LAST, \"_file\" {dir}, \"_offset\" {dir}",
+            self.condition(f)?
+        );
+        if let Some(l) = limit {
+            sql += &format!(" LIMIT {l}");
+        }
+        if offset > 0 {
+            sql += &format!(" OFFSET {offset}");
+        }
+        Ok(sql)
+    }
+
+    /// Matching events as objects holding only the fields each event has.
+    pub async fn search(&self, f: &Filter, fields: &[String], limit: usize, offset: usize, oldest: bool) -> Result<Vec<Map<String, Value>>> {
+        let t = self.sql(&self.search_sql(f, fields, Some(limit), offset, oldest)?, limit).await?;
+        Ok(t.rows
+            .into_iter()
+            .map(|r| t.columns.iter().cloned().zip(r).filter(|(_, v)| !v.is_null()).collect())
+            .collect())
+    }
+
+    pub async fn top(&self, f: &Filter, fields: &[String], limit: usize) -> Result<Table> {
+        if fields.is_empty() {
+            bail!("name at least one field");
+        }
+        let snap = self.snapshot();
+        let cols: Vec<String> =
+            fields.iter().map(|x| query::resolve(x, &snap.columns).map(ident)).collect::<Result<_>>()?;
+        let present = cols.iter().map(|c| format!("{c} IS NOT NULL")).collect::<Vec<_>>().join(" AND ");
+        let c = cols.join(", ");
+        // no aliases: a log can contain fields called "events" or anything else
+        let sql = format!(
+            "SELECT {c}, count(*), min(\"_time\"), max(\"_time\") \
+             FROM events WHERE {} AND {present} GROUP BY {c} ORDER BY count(*) DESC, {c} LIMIT {}",
+            self.condition(f)?,
+            limit.saturating_add(1)
+        );
+        let mut t = self.sql(&sql, limit).await?;
+        t.columns.truncate(fields.len());
+        t.columns.extend(["events", "first_seen", "last_seen"].map(String::from));
+        Ok(t)
+    }
+
+    /// How many matching events carry each extracted field, most common first.
+    pub async fn fields(&self, f: &Filter) -> Result<Vec<(String, u64)>> {
+        let snap = self.snapshot();
+        if f.q.trim().is_empty() && f.from.is_none() && f.to.is_none() {
+            return Ok(snap.field_counts.clone()); // counted at ingest
+        }
+        if snap.field_counts.is_empty() {
+            return Ok(vec![]);
+        }
+        let cols = snap.field_counts.iter().map(|(c, _)| format!("count({0}) AS {0}", ident(c))).collect::<Vec<_>>();
+        let t = self.sql(&format!("SELECT {} FROM events WHERE {}", cols.join(", "), self.condition(f)?), 1).await?;
+        let row = t.rows.into_iter().next().unwrap_or_default();
+        let mut v: Vec<(String, u64)> =
+            t.columns.into_iter().zip(row).filter_map(|(c, n)| Some((c, n.as_u64().filter(|n| *n > 0)?))).collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        Ok(v)
+    }
+
+    pub async fn histogram(&self, f: &Filter, buckets: usize) -> Result<Histogram> {
+        let snap = self.snapshot();
+        let cond = self.condition(f)?;
+        let clamp = |t: i64| match (snap.min_time, snap.max_time) {
+            (Some(a), Some(b)) => t.clamp(a, b + 1),
+            _ => t,
+        };
+        // the range bounds the buckets; the condition alone decides what is counted
+        let start = clamp(f.from.or(snap.min_time).unwrap_or(0));
+        let end = clamp(f.to.or(snap.max_time.map(|t| t + 1)).unwrap_or(1)).max(start + 1);
+        let bucket_us = nice_bucket((end - start) / buckets.clamp(1, 2000) as i64);
+        let first = start.div_euclid(bucket_us) * bucket_us;
+        let n = ((end - 1 - first) / bucket_us + 1) as usize;
+        let sql = format!(
+            "SELECT CAST(floor((arrow_cast(\"_time\", 'Int64') - {first}) / {bucket_us}) AS BIGINT), count(*) \
+             FROM events WHERE {cond} GROUP BY 1"
+        );
+        let mut h = Histogram { bucket_us, start: first, counts: vec![0; n], total: 0, undated: 0 };
+        let (_, mut stream) = self.open_stream(&sql).await?;
+        while let Some(b) = stream.next().await {
+            let b = b?;
+            let (k, c) = (b.column(0).as_primitive::<Int64Type>(), b.column(1).as_primitive::<Int64Type>());
+            for i in 0..b.num_rows() {
+                let count = c.value(i) as u64;
+                h.total += count;
+                if k.is_null(i) {
+                    h.undated += count;
+                } else if let Some(slot) = h.counts.get_mut(k.value(i) as usize) {
+                    *slot += count;
+                }
+            }
+        }
+        Ok(h)
+    }
+}
+
+fn nice_bucket(us: i64) -> i64 {
+    const S: i64 = 1_000_000;
+    const D: i64 = 86_400;
+    [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10_800, 21_600, 43_200, D, 2 * D, 7 * D, 14 * D, 30 * D, 90 * D, 365 * D]
+        .into_iter()
+        .map(|s| s * S)
+        .find(|b| *b >= us)
+        .unwrap_or_else(|| us / (365 * D * S) * 365 * D * S + 365 * D * S)
+}
+
+/// DataFusion errors carry internal prefixes that don't help an analyst.
+fn tidy(e: DataFusionError) -> anyhow::Error {
+    let s = e.strip_backtrace();
+    let mut s = s.as_str();
+    for p in ["Error during planning: ", "Schema error: ", "SQL error: ", "This feature is not implemented: "] {
+        s = s.strip_prefix(p).unwrap_or(s);
+    }
+    anyhow!("{s}")
+}
+
+fn load(case: &Case, ctx: &SessionContext) -> Result<Snapshot> {
+    let commits = case.commits()?;
+    let mut counts: BTreeMap<&str, u64> = BTreeMap::new();
+    let mut parsers: BTreeMap<String, u64> = BTreeMap::new();
+    let (mut events, mut undated, mut min_time, mut max_time) = (0, 0, None, None);
+    let mut urls = Vec::new();
+    for s in commits.iter().flat_map(|c| &c.segments) {
+        events += s.rows;
+        undated += s.undated;
+        min_time = [min_time, s.min_time].into_iter().flatten().min();
+        max_time = [max_time, s.max_time].into_iter().flatten().max();
+        for (k, n) in &s.fields {
+            *counts.entry(k).or_default() += n;
+        }
+        for (k, n) in &s.parsers {
+            *parsers.entry(k.clone()).or_default() += n;
+        }
+        let p = case.segment_path(&s.file);
+        let url = url::Url::from_file_path(&p).map_err(|_| anyhow!("bad path {}", p.display()))?;
+        urls.push(ListingTableUrl::try_new(url, None).context("segment path")?);
+    }
+    let mut field_counts: Vec<(String, u64)> = counts.into_iter().map(|(k, n)| (k.to_string(), n)).collect();
+    field_counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let columns: Vec<String> =
+        BUILTIN.iter().map(|s| s.to_string()).chain(field_counts.iter().map(|f| f.0.clone())).collect();
+
+    let schema = Arc::new(Schema::new(
+        columns
+            .iter()
+            .map(|c| {
+                let t = match c.as_str() {
+                    "_time" => DataType::Timestamp(TimeUnit::Microsecond, None),
+                    "_level" => DataType::Int8,
+                    "_offset" => DataType::Int64,
+                    _ => DataType::Utf8View,
+                };
+                Field::new(c, t, true)
+            })
+            .collect::<Vec<_>>(),
+    ));
+    ctx.deregister_table("events")?;
+    if urls.is_empty() {
+        ctx.register_table("events", Arc::new(EmptyTable::new(schema)))?;
+    } else {
+        let opts = ListingOptions::new(Arc::new(ParquetFormat::default()))
+            .with_session_config_options(ctx.state().config())
+            .with_file_extension(".parquet");
+        let cfg = ListingTableConfig::new_with_multi_paths(urls).with_listing_options(opts).with_schema(schema);
+        ctx.register_table("events", Arc::new(ListingTable::try_new(cfg)?))?;
+    }
+    Ok(Snapshot { commits, columns, field_counts, parsers, events, undated, min_time, max_time })
+}
+
+/// Reads one column as JSON-ish cells: numbers stay numbers, times become readable, the rest is text.
+pub struct Column<'a> {
+    array: &'a ArrayRef,
+    text: Option<&'a StringViewArray>,
+    format: ArrayFormatter<'a>,
+}
+
+impl<'a> Column<'a> {
+    pub fn all(b: &'a RecordBatch) -> Result<Vec<Self>> {
+        const FORMAT: FormatOptions = FormatOptions::new();
+        b.columns()
+            .iter()
+            .map(|array| {
+                Ok(Self { array, text: array.as_string_view_opt(), format: ArrayFormatter::try_new(array.as_ref(), &FORMAT)? })
+            })
+            .collect()
+    }
+
+    pub fn is_null(&self, i: usize) -> bool {
+        self.array.is_null(i)
+    }
+
+    /// The cell without copying, if this is a plain text column and it isn't null.
+    pub fn text(&self, i: usize) -> Option<&'a str> {
+        self.text.filter(|_| !self.is_null(i)).map(|t| t.value(i))
+    }
+
+    pub fn value(&self, i: usize) -> Value {
+        if self.is_null(i) {
+            return Value::Null;
+        }
+        if let Some(t) = self.text(i) {
+            return t.into();
+        }
+        match self.array.data_type() {
+            DataType::Timestamp(TimeUnit::Microsecond, None) => {
+                timeparse::display(self.array.as_primitive::<TimestampMicrosecondType>().value(i)).into()
+            }
+            t if t.is_integer() || t.is_floating() => {
+                let s = self.format.value(i).to_string();
+                s.parse::<serde_json::Number>().map(Value::Number).unwrap_or_else(|_| json!(s))
+            }
+            DataType::Boolean => json!(self.array.as_boolean().value(i)),
+            _ => self.format.value(i).to_string().into(),
+        }
+    }
+}
+
+pub fn rows(b: &RecordBatch) -> Result<Vec<Vec<Value>>> {
+    let cols = Column::all(b)?;
+    Ok((0..b.num_rows()).map(|i| cols.iter().map(|c| c.value(i)).collect()).collect())
+}
+
+pub fn cell(v: &Value) -> String {
+    match v {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        v => v.to_string(),
+    }
+}
+
+// ---------------------------------------------------------------- cidr_match(text, 'network')
+
+fn to_bits(ip: IpAddr) -> (u128, u8) {
+    match ip {
+        IpAddr::V4(v) => (u32::from(v) as u128, 32),
+        IpAddr::V6(v) => match v.to_ipv4_mapped() {
+            Some(v4) => (u32::from(v4) as u128, 32),
+            None => (u128::from(v), 128),
+        },
+    }
+}
+
+/// The address at the start of `ip`, `ip:port:iface` or `[v6]:port`.
+fn leading_ip(s: &str) -> Option<IpAddr> {
+    let s = s.trim();
+    if let Some(r) = s.strip_prefix('[') {
+        return r.split(']').next()?.parse().ok();
+    }
+    match s.split_once(':') {
+        Some((head, _)) if head.contains('.') => head.parse().ok(),
+        _ => s.parse().ok(),
+    }
+}
+
+fn parse_cidr(s: &str) -> Option<(u128, u8, u8)> {
+    let (ip, len) = s.split_once('/').map_or((s, None), |(a, b)| (a, Some(b)));
+    let (bits, width) = to_bits(ip.trim().parse().ok()?);
+    let len = len.map_or(Some(width), |l| l.trim().parse().ok()).filter(|l| *l <= width)?;
+    Some((bits, width, len))
+}
+
+fn cidr_match(args: &[ColumnarValue]) -> datafusion::error::Result<ColumnarValue> {
+    let ColumnarValue::Scalar(ScalarValue::Utf8(Some(net))) = &args[1] else {
+        return Err(DataFusionError::Plan("cidr_match: the network must be a constant, like '10.0.0.0/8'".into()));
+    };
+    let (bits, width, len) = parse_cidr(net)
+        .ok_or_else(|| DataFusionError::Plan(format!("cidr_match: '{net}' isn't a network like 10.0.0.0/8")))?;
+    let shift = (width - len) as u32;
+    let top = |x: u128| x.checked_shr(shift).unwrap_or(0);
+    let want = top(bits);
+    let scalar = matches!(args[0], ColumnarValue::Scalar(_));
+    let col: ArrayRef = args[0].clone().into_array(1)?;
+    let col = col.as_string_view();
+    let mut out = BooleanBuilder::with_capacity(col.len());
+    for v in col.iter() {
+        out.append_option(v.map(|v| leading_ip(v).map(to_bits).is_some_and(|(b, w)| w == width && top(b) == want)));
+    }
+    let out = out.finish();
+    Ok(if scalar {
+        ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?)
+    } else {
+        ColumnarValue::Array(Arc::new(out))
+    })
+}

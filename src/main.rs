@@ -1,0 +1,515 @@
+mod case;
+mod engine;
+mod export;
+mod ingest;
+mod parse;
+mod query;
+mod rules;
+#[cfg(test)]
+mod tests;
+mod timeparse;
+mod tui;
+mod web;
+
+use anyhow::{Context, Result, anyhow, bail};
+use case::Case;
+use chrono_tz::Tz;
+use clap::{Args, Parser, Subcommand};
+use engine::{Engine, Filter, Table, cell};
+use export::{Encoder, Format, printable, thousands};
+use futures::StreamExt;
+use std::io::{IsTerminal, Write};
+use std::path::PathBuf;
+
+/// Many threads building many small strings: the system allocator costs ingest about a quarter of its speed.
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// Portable emergency SIEM: bulk-ingest syslog into a case folder, then search it
+/// from a web UI, a terminal UI or the command line.
+#[derive(Parser)]
+#[command(version, after_help = "Start with:\n  syslog_parser ingest CASE LOGS...\n  syslog_parser serve CASE")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Read log files or folders into a case (created if needed)
+    ///
+    /// Handles plain text, UTF-16, .gz, .zst, .bz2 and .zip. Safe to interrupt and rerun:
+    /// finished files are skipped, and logs that have grown continue where they left off.
+    Ingest {
+        case: PathBuf,
+        #[arg(required = true)]
+        inputs: Vec<PathBuf>,
+        /// Parsing rules for unusual formats (see `rules example`)
+        #[arg(long)]
+        rules: Option<PathBuf>,
+        /// Time zone of timestamps that don't state one, e.g. America/Chicago
+        #[arg(long, default_value = "UTC")]
+        tz: String,
+        /// Year for timestamps without one (default: worked out from each file's modified time)
+        #[arg(long)]
+        year: Option<i32>,
+        /// Parser threads (default: based on cores and free memory)
+        #[arg(long)]
+        workers: Option<usize>,
+        /// MB of log text per segment; lower it on machines with little memory
+        #[arg(long, default_value_t = 64, value_parser = clap::value_parser!(u16).range(1..=1024))]
+        chunk_mb: u16,
+        /// Ingest even files whose content is already in the case
+        #[arg(long)]
+        force: bool,
+    },
+    /// Browse a case in the web browser (this machine only)
+    Serve {
+        case: PathBuf,
+        #[arg(long, default_value_t = 7514)]
+        port: u16,
+    },
+    /// Browse a case in the terminal
+    Tui { case: PathBuf },
+    /// Print or export matching events
+    Search {
+        case: PathBuf,
+        #[command(flatten)]
+        filter: FilterArgs,
+        /// Only these fields, comma-separated
+        #[arg(long, short = 'F', value_delimiter = ',')]
+        fields: Vec<String>,
+        /// Maximum events; 0 for all
+        #[arg(long, short = 'n', default_value_t = 100)]
+        limit: usize,
+        /// Oldest events first
+        #[arg(long)]
+        oldest: bool,
+        #[command(flatten)]
+        out: OutArgs,
+    },
+    /// Count the most common values of a field, or combinations of several
+    Top {
+        case: PathBuf,
+        /// Field, or comma-separated fields
+        fields: String,
+        #[command(flatten)]
+        filter: FilterArgs,
+        #[arg(long, short = 'n', default_value_t = 25)]
+        limit: usize,
+        #[command(flatten)]
+        out: OutArgs,
+    },
+    /// List extracted fields and how many events have each
+    Fields {
+        case: PathBuf,
+        #[command(flatten)]
+        filter: FilterArgs,
+    },
+    /// Show event counts over time
+    Hist {
+        case: PathBuf,
+        #[command(flatten)]
+        filter: FilterArgs,
+        #[arg(long, default_value_t = 40)]
+        buckets: usize,
+    },
+    /// Run read-only SQL against the `events` table
+    ///
+    /// Column names are case-sensitive. cidr_match(field, '10.0.0.0/8') tests IP ranges.
+    Sql {
+        case: PathBuf,
+        sql: String,
+        /// Maximum rows; 0 for all
+        #[arg(long, short = 'n', default_value_t = 1000)]
+        limit: usize,
+        #[command(flatten)]
+        out: OutArgs,
+    },
+    /// Summarise a case: time span, parsers, source files
+    Info {
+        case: PathBuf,
+        /// List every source file with its SHA-256
+        #[arg(long)]
+        sources: bool,
+    },
+    /// Work with parsing rules
+    #[command(subcommand)]
+    Rules(RulesCmd),
+    /// Explain the search language
+    Syntax,
+}
+
+#[derive(Subcommand)]
+enum RulesCmd {
+    /// Print an annotated example rules file
+    Example,
+    /// Show how the first lines of a file would be parsed, without ingesting
+    Test {
+        rules: PathBuf,
+        file: PathBuf,
+        #[arg(long, short = 'n', default_value_t = 5)]
+        lines: usize,
+        #[arg(long, default_value = "UTC")]
+        tz: String,
+    },
+}
+
+#[derive(Args)]
+struct FilterArgs {
+    /// Search, e.g. 'action=deny dst_port=22' (see `syntax`)
+    #[arg(default_value = "", allow_hyphen_values = true)]
+    query: String,
+    /// Events at or after this time (UTC), e.g. "2026-07-04 12:00"
+    #[arg(long)]
+    from: Option<String>,
+    /// Events before this time (UTC)
+    #[arg(long)]
+    to: Option<String>,
+}
+
+impl FilterArgs {
+    fn get(self) -> Result<Filter> {
+        Filter::new(&self.query, self.from.as_deref(), self.to.as_deref())
+    }
+}
+
+#[derive(Args)]
+struct OutArgs {
+    /// Output format (default: table, or csv with --output)
+    #[arg(long, short = 'f', value_enum)]
+    format: Option<Format>,
+    /// Write to a file
+    #[arg(long, short = 'o')]
+    output: Option<PathBuf>,
+    /// In CSV, defuse cells that spreadsheets would run as formulas (changes the data)
+    #[arg(long)]
+    excel_safe: bool,
+}
+
+impl OutArgs {
+    fn format(&self) -> Format {
+        self.format.unwrap_or(if self.output.is_some() { Format::Csv } else { Format::Table })
+    }
+
+    /// Stream a query to stdout or a file.
+    async fn stream(&self, e: &Engine, sql: &str, limit: usize) -> Result<()> {
+        let mut w: Box<dyn Write> = match &self.output {
+            Some(p) => {
+                Box::new(std::io::BufWriter::new(std::fs::File::create(p).with_context(|| format!("creating {}", p.display()))?))
+            }
+            None => Box::new(std::io::stdout().lock()),
+        };
+        let (schema, mut s) = e.open_stream(sql).await?;
+        let enc = Encoder::new(self.format(), self.excel_safe, &schema);
+        w.write_all(&enc.header()?)?;
+        let mut n = 0;
+        while let Some(b) = s.next().await {
+            let mut b = b?;
+            if limit > 0 {
+                b = b.slice(0, b.num_rows().min(limit - n));
+            }
+            n += b.num_rows();
+            w.write_all(&enc.batch(&b)?)?;
+            if limit > 0 && n >= limit {
+                break;
+            }
+        }
+        w.flush()?;
+        if let Some(p) = &self.output {
+            eprintln!("wrote {} row(s) to {}", thousands(n as u64), p.display());
+        }
+        Ok(())
+    }
+}
+
+fn main() {
+    let cli = Cli::parse();
+    let rt = tokio::runtime::Runtime::new().expect("starting runtime");
+    let r = rt.block_on(run(cli.cmd));
+    // don't wait for abandoned query tasks
+    rt.shutdown_background();
+    if let Err(e) = r {
+        // `... | head` closing the pipe is not an error
+        if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe) {
+            return;
+        }
+        eprintln!("error: {}", printable(&format!("{e:#}")));
+        std::process::exit(1);
+    }
+}
+
+fn open(p: &std::path::Path) -> Result<Engine> {
+    Engine::open(Case::open(p)?)
+}
+
+fn zone(s: &str) -> Result<Tz> {
+    s.parse().map_err(|_| anyhow!("unknown time zone '{s}'; use a name like UTC or America/Chicago"))
+}
+
+async fn run(cmd: Cmd) -> Result<()> {
+    match cmd {
+        Cmd::Ingest { case, inputs, rules, tz, year, workers, chunk_mb, force } => {
+            let opts = ingest::Options {
+                tz: zone(&tz)?,
+                year,
+                rules: rules.as_deref().map(rules::RuleSet::load).transpose()?.unwrap_or_default(),
+                rules_name: rules.as_deref().map(std::fs::read_to_string).transpose()?,
+                force,
+                workers,
+                chunk_mb: chunk_mb as usize,
+                quiet: false,
+            };
+            let start = std::time::Instant::now();
+            let case = Case::open_or_create(&case)?;
+            let s = tokio::task::block_in_place(|| ingest::run(&case, &inputs, &opts))?;
+            print_summary(&s, start.elapsed().as_secs_f64(), &tz);
+        }
+        Cmd::Serve { case, port } => web::serve(open(&case)?, port).await?,
+        Cmd::Tui { case } => {
+            let e = open(&case)?;
+            tokio::task::block_in_place(|| tui::run(e))?
+        }
+        Cmd::Search { case, filter, fields, limit, oldest, out } => {
+            let e = open(&case)?;
+            let f = filter.get()?;
+            let fields = match (fields.is_empty(), out.format()) {
+                (true, Format::Table) => ["_time", "_host", "_app", "_msg"].map(String::from).to_vec(),
+                (true, Format::Raw) => vec!["_raw".into()],
+                // leave out columns that would be empty throughout
+                (true, Format::Csv) => {
+                    let mut v: Vec<String> = case::BUILTIN.map(String::from).to_vec();
+                    v.extend(e.fields(&f).await?.into_iter().map(|x| x.0));
+                    v
+                }
+                _ => fields,
+            };
+            let sql = e.search_sql(&f, &fields, (limit > 0).then_some(limit), 0, oldest)?;
+            if out.format() == Format::Table && out.output.is_none() {
+                let t = e.sql(&sql, if limit == 0 { usize::MAX } else { limit }).await?;
+                print_table(&t, true)?;
+                if limit > 0 && t.rows.len() == limit {
+                    eprintln!("(stopped at {limit}; use -n for more, 0 for all)");
+                }
+            } else {
+                out.stream(&e, &sql, limit).await?;
+            }
+        }
+        Cmd::Top { case, fields, filter, limit, out } => {
+            let e = open(&case)?;
+            let fields: Vec<String> = fields.split(',').map(|f| f.trim().to_string()).filter(|f| !f.is_empty()).collect();
+            let t = e.top(&filter.get()?, &fields, limit).await?;
+            emit(&t, &out)?;
+        }
+        Cmd::Fields { case, filter } => {
+            let e = open(&case)?;
+            let rows = e.fields(&filter.get()?).await?;
+            let rows = rows.into_iter().map(|(f, n)| vec![f.into(), n.into()]).collect();
+            print_table(&Table { columns: vec!["field".into(), "events".into()], rows, truncated: false }, false)?;
+        }
+        Cmd::Hist { case, filter, buckets } => {
+            let e = open(&case)?;
+            let h = e.histogram(&filter.get()?, buckets).await?;
+            let max = h.counts.iter().copied().max().unwrap_or(0).max(1);
+            let mut o = std::io::stdout().lock();
+            for (i, n) in h.counts.iter().enumerate() {
+                let bar = "█".repeat((*n as f64 / max as f64 * 50.0).ceil() as usize);
+                writeln!(o, "{}  {:>13}  {bar}", timeparse::display(h.start + i as i64 * h.bucket_us), thousands(*n))?;
+            }
+            writeln!(o, "{} events, {} without a timestamp", thousands(h.total), thousands(h.undated))?;
+        }
+        Cmd::Sql { case, sql, limit, out } => {
+            let e = open(&case)?;
+            if out.format() == Format::Table && out.output.is_none() {
+                let t = e.sql(&sql, if limit == 0 { usize::MAX } else { limit }).await?;
+                print_table(&t, false)?;
+                if t.truncated {
+                    eprintln!("(stopped at {limit}; use -n for more, 0 for all)");
+                }
+            } else {
+                out.stream(&e, &sql, limit).await?;
+            }
+        }
+        Cmd::Info { case, sources } => info(&open(&case)?, sources)?,
+        Cmd::Rules(RulesCmd::Example) => print!("{}", rules::EXAMPLE),
+        Cmd::Rules(RulesCmd::Test { rules, file, lines, tz }) => test_rules(&rules, &file, lines, zone(&tz)?)?,
+        Cmd::Syntax => print!("{}", query::HELP),
+    }
+    Ok(())
+}
+
+fn print_summary(s: &ingest::Summary, secs: f64, tz: &str) {
+    println!(
+        "ingested {} events from {} file(s), {:.2} GB in {:.1}s",
+        thousands(s.events),
+        s.files,
+        s.bytes as f64 / 1e9,
+        secs
+    );
+    for (p, n) in &s.parsers {
+        println!("  {:>15}  parsed as {}", thousands(*n), printable(p));
+    }
+    if s.undated > 0 {
+        println!("  {:>15}  have no recognised timestamp (time filters exclude them)", thousands(s.undated));
+    }
+    println!("times without a zone were read as {tz}");
+    const SHOW: usize = 20;
+    for (p, why) in s.skipped.iter().take(SHOW) {
+        println!("skipped {}: {}", printable(p), printable(why));
+    }
+    if s.skipped.len() > SHOW {
+        println!("... and {} more skipped", s.skipped.len() - SHOW);
+    }
+    for w in s.warnings.iter().take(SHOW) {
+        eprintln!("warning: {}", printable(w));
+    }
+    if s.warnings.len() > SHOW {
+        eprintln!("... and {} more warnings", s.warnings.len() - SHOW);
+    }
+}
+
+fn info(e: &Engine, sources: bool) -> Result<()> {
+    let s = e.snapshot();
+    let mut o = std::io::stdout().lock();
+    let files: Vec<_> = s.commits.iter().flat_map(|c| c.sources.iter().map(move |x| (c, x))).collect();
+    let show = |t: Option<i64>| t.map(timeparse::display).unwrap_or_else(|| "-".into());
+    writeln!(o, "case      {}", e.case.dir.display())?;
+    writeln!(o, "events    {} ({} without a timestamp)", thousands(s.events), thousands(s.undated))?;
+    writeln!(o, "span      {} to {} UTC", show(s.min_time), show(s.max_time))?;
+    writeln!(o, "sources   {}", files.len())?;
+    writeln!(o, "fields    {}", s.field_counts.len())?;
+    for (p, n) in &s.parsers {
+        writeln!(o, "parser    {}: {}", printable(p), thousands(*n))?;
+    }
+    for (_, x) in files.iter().filter(|(_, x)| x.error.is_some()) {
+        writeln!(o, "PARTIAL   {}: {}", printable(&x.path), printable(x.error.as_deref().unwrap_or("")))?;
+    }
+    if sources {
+        writeln!(o, "\nsha256\tbytes\tstart\tevents\tmodified\tingested\tzone\tpath")?;
+        for (c, x) in files {
+            writeln!(
+                o,
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                x.sha256, x.size, x.start_offset, x.events, x.mtime, c.time, c.timezone, printable(&x.path)
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn test_rules(rules: &std::path::Path, file: &std::path::Path, lines: usize, tz: Tz) -> Result<()> {
+    use std::io::{BufRead, Read};
+    let rules = rules::RuleSet::load(rules)?;
+    let f = std::fs::File::open(file).with_context(|| format!("opening {}", file.display()))?;
+    let ctx = timeparse::TimeCtx::new(tz, None, f.metadata()?.modified()?.into());
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    let mut r = std::io::BufReader::new(encoding_rs_io::DecodeReaderBytes::new(f.take(64 << 20)));
+    let mut o = std::io::stdout().lock();
+    writeln!(o, "{} rule(s) loaded", rules.len())?;
+    let mut buf = Vec::new();
+    let mut n = 0;
+    while n < lines {
+        buf.clear();
+        if r.read_until(b'\n', &mut buf)? == 0 {
+            break;
+        }
+        let text = String::from_utf8_lossy(&buf);
+        let line = text.trim_end_matches(['\n', '\r']);
+        if line.trim().is_empty() {
+            continue;
+        }
+        n += 1;
+        let ev = parse::parse_line(line, &name, &rules, &ctx);
+        writeln!(o, "\n{}", printable(line))?;
+        let mut show = |k: &str, v: Option<&str>| match v {
+            Some(v) => writeln!(o, "  {k:<16} {}", printable(v)),
+            None => Ok(()),
+        };
+        show("_rule", Some(&ev.rule))?;
+        show("_time", Some(&ev.time.map(timeparse::display).unwrap_or_else(|| "(none)".into())))?;
+        show("_host", ev.host.as_deref())?;
+        show("_app", ev.app.as_deref())?;
+        show("_pid", ev.pid.as_deref())?;
+        show("_severity", ev.level.map(|l| parse::SEVERITIES[l as usize]))?;
+        show("_msg", Some(&ev.msg))?;
+        for (k, v) in &ev.fields {
+            show(k, Some(v))?;
+        }
+    }
+    if n == 0 {
+        bail!("{} has no lines to test", file.display());
+    }
+    Ok(())
+}
+
+fn emit(t: &Table, out: &OutArgs) -> Result<()> {
+    if out.format() == Format::Table && out.output.is_none() {
+        return print_table(t, false);
+    }
+    if out.format() == Format::Raw {
+        bail!("raw output only applies to search");
+    }
+    // small, already in memory: reuse the encoder's rules through JSON or CSV directly
+    let mut w: Box<dyn Write> = match &out.output {
+        Some(p) => Box::new(std::fs::File::create(p)?),
+        None => Box::new(std::io::stdout().lock()),
+    };
+    w.write_all(&Encoder::table(out.format(), out.excel_safe, t)?)?;
+    Ok(())
+}
+
+/// Aligned columns. The last column of a listing is cut to the terminal width.
+fn print_table(t: &Table, cut: bool) -> Result<()> {
+    let rows: Vec<Vec<String>> = t.rows.iter().map(|r| r.iter().map(|v| printable(&cell(v))).collect()).collect();
+    let tty = std::io::stdout().is_terminal();
+    let cap = if tty { 60 } else { usize::MAX };
+    let width = |s: &str| s.chars().count();
+    let widths: Vec<usize> = t
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(i, c)| rows.iter().map(|r| width(&r[i])).max().unwrap_or(0).max(width(c)).min(cap))
+        .collect();
+    let term = if tty && cut { crossterm::terminal::size().map_or(usize::MAX, |s| s.0 as usize) } else { usize::MAX };
+    let mut o = std::io::BufWriter::new(std::io::stdout().lock());
+    let header: Vec<String> = t.columns.iter().map(|c| printable(c)).collect();
+    for r in std::iter::once(&header).chain(&rows) {
+        let mut line = String::new();
+        for (i, c) in r.iter().enumerate() {
+            let last = i + 1 == r.len();
+            if last {
+                line.push_str(c);
+            } else {
+                let shown: String = if width(c) > cap { c.chars().take(cap - 1).chain(['…']).collect() } else { c.clone() };
+                line.push_str(&shown);
+                line.extend(std::iter::repeat_n(' ', widths[i] - width(&shown) + 2));
+            }
+        }
+        if width(&line) > term {
+            line = line.chars().take(term.saturating_sub(1)).chain(['…']).collect();
+        }
+        writeln!(o, "{}", line.trim_end())?;
+    }
+    o.flush()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    #[test]
+    fn arguments() {
+        <Cli as clap::CommandFactory>::command().debug_assert();
+        for args in [
+            "top c src_ip,dst_ip",
+            "top c src_ip action=deny -n 5",
+            "search c",
+            "search c -action=allow -n 2",
+            "fields c",
+            "hist c --from 2026-07-04",
+        ] {
+            Cli::try_parse_from(["x"].into_iter().chain(args.split(' '))).unwrap_or_else(|e| panic!("{args}: {e}"));
+        }
+    }
+}

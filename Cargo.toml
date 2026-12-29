@@ -1,0 +1,52 @@
+[package]
+name = "syslog_parser"
+version = "0.10.0"
+edition = "2024"
+rust-version = "1.90"
+description = "Portable emergency SIEM: bulk-ingest syslog, then search it from a web UI, TUI or CLI"
+license = "GPL-3.0-only"
+repository = "https://github.com/jwmasekre/emergency-siem"
+
+[dependencies]
+ahash = "0.8"
+anyhow = "1"
+axum = "0.8"
+bzip2 = "0.6"
+chrono = "0.4"
+chrono-tz = "0.10"
+clap = { version = "4", features = ["derive"] }
+crossterm = "0.29"
+csv = "1"
+datafusion = { version = "54", default-features = false, features = ["parquet", "sql", "regex_expressions", "string_expressions", "unicode_expressions", "datetime_expressions", "nested_expressions", "crypto_expressions"] }
+encoding_rs_io = "0.1"
+flate2 = "1"
+futures = "0.3"
+getrandom = "0.3"
+memchr = "2"
+mimalloc = { version = "0.1", default-features = false }
+ratatui = "0.30"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.11"
+sysinfo = { version = "0.38", default-features = false, features = ["system"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time"] }
+toml = "1"
+url = "2"
+walkdir = "2"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+zstd = "0.13"
+
+# only used by examples/quickscan.rs, the original single-pass scanner
+[dev-dependencies]
+memmap2 = "0.9"
+rayon = "1"
+
+[profile.release]
+incremental = true
+overflow-checks = true
+strip = "debuginfo"
+
+# this crate only parses and orchestrates; checks stay on because its input is hostile
+[profile.release.package."*"]
+overflow-checks = false

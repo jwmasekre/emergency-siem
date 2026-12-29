@@ -1,0 +1,82 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, name: windows-x64, exe: syslog_parser.exe }
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, name: linux-x64, exe: syslog_parser }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: |
+          rustup toolchain install 1.90.0 --profile minimal --target ${{ matrix.target }}
+          rustup default 1.90.0
+      - name: musl compiler
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Test
+        run: cargo test --release --locked --target ${{ matrix.target }}
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }} --bins
+      - name: Smoke test
+        run: |
+          exe=target/${{ matrix.target }}/release/${{ matrix.exe }}
+          mkdir logs && echo '<13>Jul  4 12:00:00 host app[1]: user=alice action=deny' > logs/a.log
+          "$exe" ingest smoke logs
+          "$exe" search smoke 'action=deny' -f raw | grep alice
+      - name: Package
+        run: |
+          python3 .github/third_party.py ${{ matrix.target }} || python .github/third_party.py ${{ matrix.target }}
+          mkdir "$PKG"
+          cp target/${{ matrix.target }}/release/${{ matrix.exe }} README.md LICENSE THIRD-PARTY-LICENSES.txt rules.example.toml "$PKG"/
+          if [ "$RUNNER_OS" = Windows ]; then 7z a "$PKG.zip" "$PKG"; else tar czf "$PKG.tar.gz" "$PKG"; fi
+        env:
+          PKG: emergency-siem-${{ matrix.name }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.name }}
+          path: |
+            emergency-siem-*.zip
+            emergency-siem-*.tar.gz
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        run: |
+          test "$GITHUB_REF_NAME" = "v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          cd dist && sha256sum emergency-siem-* > SHA256SUMS && cat SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "$GITHUB_REF_NAME" --notes-file ../.github/release-notes.md *
+        env:
+          GH_TOKEN: ${{ github.token }}

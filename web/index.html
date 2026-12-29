@@ -1,0 +1,356 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>syslog_parser</title>
+<style>
+:root {
+  color-scheme: light;
+  --page: #f5f6f7; --surface: #fff; --raised: #eef0f2; --line: #dcdfe3;
+  --text: #191919; --muted: #5f656d; --series: #257de0; --wash: #257de022; --crit: #b92728; --mark: #ffe9a8;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --page: #111214; --surface: #191919; --raised: #26282b; --line: #35383c;
+    --text: #efefef; --muted: #a2a6ab; --series: #338ced; --wash: #338ced2e; --crit: #f08081; --mark: #5c4a12;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--text); font: 13px/1.45 system-ui, "Segoe UI", sans-serif; }
+button, input, textarea { font: inherit; color: inherit; }
+button { background: var(--surface); border: 1px solid var(--line); border-radius: 5px; padding: 5px 11px; cursor: pointer; }
+button:hover { background: var(--raised); }
+button.primary { background: #1b64be; border-color: #1b64be; color: #fff; }
+input, textarea { background: var(--surface); border: 1px solid var(--line); border-radius: 5px; padding: 6px 9px; }
+:focus-visible { outline: 2px solid var(--series); outline-offset: 1px; }
+.mono, td, textarea, #q { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: 12px; }
+.muted { color: var(--muted); }
+[hidden] { display: none !important; }
+header { display: flex; gap: 16px; align-items: center; padding: 8px 16px; background: var(--surface); border-bottom: 1px solid var(--line); }
+#case { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1; }
+nav { display: flex; gap: 2px; }
+nav button { border-color: transparent; background: none; }
+nav button[aria-selected=true] { background: var(--raised); font-weight: 600; }
+main { padding: 12px 16px 40px; }
+.bar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+#q { flex: 1 1 320px; font-size: 13px; }
+.bar input.time { width: 168px; }
+#status { min-height: 20px; margin: 8px 0; }
+.error { color: var(--crit); white-space: pre-wrap; }
+.panel { background: var(--surface); border: 1px solid var(--line); border-radius: 6px; }
+#chart { position: relative; padding: 8px 12px 4px; margin-bottom: 12px; }
+#chart svg { display: block; width: 100%; height: 110px; cursor: crosshair; touch-action: none; user-select: none; }
+#chart text { fill: var(--muted); font-size: 11px; }
+#tip { position: absolute; pointer-events: none; background: var(--surface); border: 1px solid var(--line); border-radius: 5px;
+  padding: 4px 8px; box-shadow: 0 2px 8px #0003; white-space: nowrap; top: 4px; z-index: 2; }
+#layout { display: grid; grid-template-columns: 250px minmax(0, 1fr); gap: 12px; align-items: start; }
+@media (max-width: 800px) { #layout { grid-template-columns: minmax(0, 1fr); } #layout > div { overflow-x: auto; } #events { min-width: 720px; } #foot { flex-wrap: wrap; } #fields { max-height: 240px; position: static; } }
+#fields { max-height: calc(100vh - 24px); overflow: auto; position: sticky; top: 12px; padding: 8px; }
+#fields input { width: 100%; margin-bottom: 6px; }
+.field { display: flex; width: 100%; justify-content: space-between; gap: 8px; border: 0; background: none; padding: 3px 6px; text-align: left; }
+.field span:first-child { overflow: hidden; text-overflow: ellipsis; }
+.num { font-variant-numeric: tabular-nums; text-align: right; }
+.values { padding: 2px 0 8px 6px; }
+.val { display: grid; grid-template-columns: minmax(0,1fr) auto auto; gap: 4px; align-items: center; position: relative; padding: 1px 4px; }
+.val i { position: absolute; inset: 1px auto 1px 0; background: var(--wash); border-radius: 0 4px 4px 0; }
+.val > span { position: relative; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pm { position: relative; display: inline-flex; gap: 2px; }
+.pm button { padding: 0; width: 20px; height: 20px; line-height: 1; }
+.scroll { overflow: auto; }
+table { border-collapse: collapse; width: 100%; }
+th { text-align: left; font-weight: 600; color: var(--muted); padding: 6px 10px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+td { padding: 3px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+#events > tbody > tr.ev { cursor: pointer; }
+#events > tbody > tr.ev:hover { background: var(--raised); }
+#events { table-layout: fixed; }
+#events tr.ev td { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#events .t { width: 178px; } #events .s { width: 82px; } #events .h { width: 150px; } #events .a { width: 120px; }
+.sev { color: var(--crit); font-weight: 600; }
+.detail td { background: var(--page); padding: 8px 12px; }
+.detail pre { white-space: pre-wrap; word-break: break-all; margin: 0 0 8px; font: inherit; }
+.detail dl { display: grid; grid-template-columns: max-content auto minmax(0,1fr); gap: 2px 10px; margin: 0; align-items: center; }
+.detail dd { margin: 0; word-break: break-all; }
+#foot { padding: 8px 12px; display: flex; gap: 8px; align-items: center; }
+textarea { width: 100%; min-height: 110px; resize: vertical; }
+#out td { white-space: pre-wrap; word-break: break-word; max-width: 640px; }
+#help { white-space: pre-wrap; padding: 12px; margin: 0 0 12px; }
+summary { cursor: pointer; color: var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <strong>syslog_parser</strong>
+  <nav role="tablist">
+    <button role="tab" data-tab="search">Events</button>
+    <button role="tab" data-tab="sql">SQL</button>
+    <button role="tab" data-tab="sources">Sources</button>
+  </nav>
+  <span id="case" class="muted mono"></span>
+  <span id="stats" class="muted"></span>
+</header>
+<main>
+  <section id="search">
+    <form class="bar" id="form">
+      <input id="q" aria-label="Search" placeholder='action=deny dst_port=22 "failed login"' autocomplete="off" spellcheck="false">
+      <label>From <input class="time mono" id="from" placeholder="start (UTC)" autocomplete="off"></label>
+      <label>To <input class="time mono" id="to" placeholder="end (UTC)" autocomplete="off"></label>
+      <button class="primary">Search</button>
+      <button type="button" id="clear">Clear</button>
+      <button type="button" id="helpbtn" aria-expanded="false">Syntax</button>
+    </form>
+    <div id="status" class="muted" role="status"></div>
+    <pre id="help" class="panel mono" hidden></pre>
+    <div id="chart" class="panel">
+      <div class="muted" id="charttitle"></div>
+      <svg id="svg" role="img" aria-label="Events over time"></svg>
+      <div id="tip" hidden></div>
+      <details><summary>Show as table</summary><div class="scroll" id="charttable" style="max-height:220px"></div></details>
+    </div>
+    <div id="layout">
+      <aside id="fields" class="panel">
+        <input id="ff" placeholder="Filter fields" aria-label="Filter fields">
+        <div id="flist"></div>
+      </aside>
+      <div class="panel">
+        <table id="events">
+          <thead><tr><th class="t"><button type="button" id="order" style="border:0;padding:0;background:none;font-weight:600"></button></th>
+            <th class="s">Severity</th><th class="h">Host</th><th class="a">App</th><th>Message</th></tr></thead>
+          <tbody></tbody>
+        </table>
+        <div id="foot">
+          <button type="button" id="more">Load more</button>
+          <span style="flex:1"></span><span class="muted">Export all matches:</span>
+          <button type="button" data-export="csv">CSV</button>
+          <button type="button" data-export="json">JSON</button>
+          <button type="button" data-export="raw">Raw log</button>
+        </div>
+      </div>
+    </div>
+  </section>
+  <section id="sql" hidden>
+    <p class="muted">Read-only SQL over the <code>events</code> table. Names are case-sensitive; put odd ones in "double quotes".
+      <code>cidr_match(src, '10.0.0.0/8')</code> tests IP ranges. Ctrl+Enter runs.</p>
+    <textarea id="sqltext" spellcheck="false" aria-label="SQL">SELECT _host, _severity, count(*) AS events
+FROM events
+GROUP BY _host, _severity
+ORDER BY events DESC
+LIMIT 50</textarea>
+    <div class="bar" style="margin-top:8px"><button class="primary" id="run">Run</button><button id="sqlcsv">Export CSV</button>
+      <button id="fromsearch">Copy from current search</button></div>
+    <div id="sqlstatus" class="muted" role="status" style="margin:8px 0"></div>
+    <div class="panel scroll" id="out"></div>
+  </section>
+  <section id="sources" hidden><p id="srcinfo" class="muted"></p><div class="panel scroll" id="srctable"></div></section>
+</main>
+<script>
+"use strict";
+// Log content is hostile: it only ever reaches the page through textContent.
+const $ = id => document.getElementById(id);
+const el = (tag, cls, ...kids) => { const e = document.createElement(tag); if (cls) e.className = cls; e.append(...kids.map(k => k ?? "")); return e; };
+const fmt = n => Number(n).toLocaleString("en-US");
+const compact = n => n < 10000 ? fmt(n) : Intl.NumberFormat("en-US", { notation: "compact" }).format(n);
+const time = us => new Date(us / 1000).toISOString().replace("T", " ").slice(0, 19);
+let state = { q: "", from: "", to: "", oldest: false }, abort, shown = 0, lastSql = "", info;
+const PAGE = 100;
+
+async function api(path, body, signal) {
+  const r = await fetch("/api/" + path, body ? { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal } : { signal });
+  const text = await r.text();
+  let j; try { j = JSON.parse(text); } catch { throw Error(text || r.statusText); }
+  if (!r.ok) throw Error(j.error || r.statusText);
+  return j;
+}
+
+// ---- search
+function read() { state.q = $("q").value.trim(); state.from = $("from").value.trim(); state.to = $("to").value.trim(); }
+function go(push = true) {
+  $("q").value = state.q; $("from").value = state.from; $("to").value = state.to;
+  $("order").textContent = "Time (UTC) " + (state.oldest ? "↑" : "↓");
+  if (push) history.pushState(null, "", "#" + new URLSearchParams(Object.entries(state).filter(([, v]) => v)));
+  run();
+}
+async function run() {
+  abort?.abort(); // dropping the request cancels the query on the server too
+  const { signal } = abort = new AbortController(), body = { ...state }, t0 = performance.now();
+  $("status").className = "muted"; $("status").textContent = "Searching…";
+  const fail = e => { if (e.name !== "AbortError") { $("status").className = "error"; $("status").textContent = e.message; } };
+  try {
+    const r = await api("search", { ...body, limit: PAGE }, signal);
+    lastSql = r.sql; shown = 0; $("events").tBodies[0].replaceChildren(); append(r.rows);
+    const secs = ((performance.now() - t0) / 1000).toFixed(1);
+    $("status").textContent = `First results in ${secs}s, counting…`;
+    const h = await api("histogram", body, signal);
+    drawChart(h);
+    $("status").textContent = `${fmt(h.total)} matching events, found in ${((performance.now() - t0) / 1000).toFixed(1)}s` +
+      (h.undated ? `. ${fmt(h.undated)} have no timestamp and aren't on the chart` : "") +
+      ((state.from || state.to) && info?.undated ? `. The time range leaves out ${fmt(info.undated)} events in this case that have no timestamp` : "");
+    drawFields(await api("fields", body, signal));
+  } catch (e) { fail(e); }
+}
+function append(rows) {
+  const tb = $("events").tBodies[0];
+  for (const r of rows) {
+    const bad = r._level <= 3;
+    const sev = el("td", bad ? "sev" : "", (bad ? "▲ " : "") + (r._severity ?? ""));
+    const tr = el("tr", "ev", el("td", "", r._time ?? "no timestamp"), sev, el("td", "", r._host), el("td", "", r._app), el("td", "", r._msg || r._raw));
+    tr.tabIndex = 0;
+    const toggle = () => { if (tr.nextSibling?.className === "detail") tr.nextSibling.remove(); else tr.after(detail(r)); };
+    tr.onclick = toggle;
+    tr.onkeydown = e => { if (e.key === "Enter") toggle(); };
+    tb.append(tr);
+  }
+  shown += rows.length;
+  $("more").hidden = rows.length < PAGE;
+  if (!shown) { const td = el("td", "muted", "No events match."); td.colSpan = 5; tb.append(el("tr", "", td)); }
+}
+function detail(r) {
+  const dl = el("dl");
+  for (const [k, v] of Object.entries(r)) if (k !== "_raw") dl.append(el("dt", "muted", k), k === "_extra" ? el("span") : plusMinus(k, String(v)), el("dd", "", String(v)));
+  const td = el("td", "", el("pre", "", r._raw), dl); td.colSpan = 5;
+  return el("tr", "detail", td);
+}
+const quote = v => /^[A-Za-z0-9_.:-]+$/.test(v) ? v : '"' + v.replaceAll('"', '\\"') + '"';
+function plusMinus(field, value) {
+  const mk = (label, title, op) => { const b = el("button", "", label); b.type = "button"; b.title = title; b.setAttribute("aria-label", title);
+    b.onclick = e => { e.stopPropagation(); read();
+      const cur = / OR /.test(state.q) ? `(${state.q})` : state.q;
+      state.q = `${cur} ${field}${op}${quote(value)}`.trim(); go(); }; return b; };
+  return el("span", "pm", mk("+", "Only this value", "="), mk("−", "Exclude this value", "!="));
+}
+
+// ---- fields
+let fieldList = [];
+function drawFields(list) { fieldList = list; renderFields(); }
+function renderFields() {
+  const want = $("ff").value.toLowerCase(), std = ["_host", "_app", "_severity", "_facility", "_msg", "_rule", "_file"].map(f => [f, null]);
+  $("flist").replaceChildren(...[...std, ...fieldList].filter(([f]) => f.toLowerCase().includes(want)).map(([f, n]) => {
+    const b = el("button", "field mono", el("span", "", f), el("span", "num muted", n === null ? "" : compact(n))), box = el("div");
+    b.type = "button"; b.setAttribute("aria-expanded", false);
+    b.onclick = async () => {
+      if (box.firstChild) { box.replaceChildren(); b.setAttribute("aria-expanded", false); return; }
+      b.setAttribute("aria-expanded", true); box.replaceChildren(el("div", "values muted", "Counting…"));
+      try {
+        const t = await api("top", { ...state, fields: [f], limit: 10 }, abort?.signal), max = t.rows[0]?.[1] || 1;
+        box.replaceChildren(el("div", "values", ...t.rows.map(([v, n]) => {
+          const bar = el("i"); bar.style.width = n / max * 100 + "%";
+          const name = el("span", "mono", v === "" ? "(empty)" : String(v)); name.title = String(v);
+          return el("div", "val", bar, name, el("span", "num muted", compact(n)), plusMinus(f, String(v)));
+        }), t.rows.length ? (t.truncated ? el("div", "muted", "Top 10 values") : "") : el("div", "muted", "No values")));
+      } catch (e) { box.replaceChildren(el("div", "error", e.message)); }
+    };
+    return el("div", "", b, box);
+  }));
+}
+$("ff").oninput = renderFields;
+
+// ---- chart
+const NS = "http://www.w3.org/2000/svg";
+const svgEl = (t, a, text) => { const e = document.createElementNS(NS, t); for (const k in a) e.setAttribute(k, a[k]); if (text) e.textContent = text; return e; };
+let chart;
+const unit = us => { const s = us / 1e6; for (const [n, u] of [[86400, "day"], [3600, "hour"], [60, "minute"], [1, "second"]]) if (s >= n) { const k = s / n; return (k === 1 ? "" : +k.toFixed(1) + " ") + u + (k === 1 ? "" : "s"); } };
+function niceMax(n) { const p = 10 ** Math.floor(Math.log10(Math.max(n, 1))); return [1, 2, 5, 10].map(m => m * p).find(x => x >= n); }
+function drawChart(h) {
+  chart = h;
+  const svg = $("svg"), W = svg.clientWidth || 900, H = 110, L = 48, B = 18, T = 8, n = h.counts.length;
+  const top = niceMax(Math.max(...h.counts, 1)), y = v => T + (H - B - T) * (1 - v / top), step = (W - L) / n;
+  $("charttitle").textContent = `Events per ${unit(h.bucket_us)} (drag to zoom)`;
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`); svg.replaceChildren();
+  for (const v of top > 1 ? [0, top / 2, top] : [0, 1]) {
+    svg.append(svgEl("line", { x1: L, x2: W, y1: y(v), y2: y(v), stroke: "var(--line)" }), svgEl("text", { x: L - 6, y: y(v) + 4, "text-anchor": "end" }, compact(v)));
+  }
+  const w = Math.max(1, Math.min(24, step - (step > 5 ? 2 : step > 2 ? 1 : 0)));
+  h.counts.forEach((c, i) => {
+    if (!c) return;
+    const x = L + i * step + (step - w) / 2, yy = Math.min(y(c), y(0) - 1.5), r = Math.min(4, w / 2, y(0) - yy); // never hide a rare event
+    svg.append(svgEl("path", { fill: "var(--series)", d: `M${x} ${y(0)}V${yy + r}q0 ${-r} ${r} ${-r}h${w - 2 * r}q${r} 0 ${r} ${r}V${y(0)}z` }));
+  });
+  const ticks = Math.max(2, Math.floor((W - L) / 170));
+  for (let t = 0; t < ticks; t++) {
+    const i = Math.floor(t * n / ticks);
+    svg.append(svgEl("text", { x: L + i * step, y: H - 4 }, time(h.start + i * h.bucket_us)));
+  }
+  const sel = svgEl("rect", { y: T, height: H - B - T, fill: "var(--wash)", width: 0 }); svg.append(sel);
+  const idx = e => { const r = svg.getBoundingClientRect(); return Math.max(0, Math.min(n - 1, Math.floor(((e.clientX - r.left) * W / r.width - L) / step))); };
+  let start = null;
+  const band = (a, b) => { sel.setAttribute("x", L + Math.min(a, b) * step); sel.setAttribute("width", (Math.abs(b - a) + 1) * step); };
+  svg.onpointercancel = () => { start = null; sel.setAttribute("width", 0); };
+  svg.onpointerdown = e => { if (e.button) return; e.preventDefault(); start = idx(e); svg.setPointerCapture(e.pointerId); };
+  svg.onpointermove = e => {
+    const i = idx(e), tip = $("tip"); band(start ?? i, i);
+    tip.replaceChildren(el("strong", "", fmt(h.counts[i])), ` events from ${time(h.start + i * h.bucket_us)}`); tip.hidden = false;
+    const r = $("chart").getBoundingClientRect(), x = e.clientX - r.left;
+    tip.style.left = (x > r.width / 2 ? x - tip.offsetWidth - 12 : x + 12) + "px";
+  };
+  svg.onpointerup = e => {
+    if (start === null) return;
+    const [a, b] = [start, idx(e)].sort((x, y) => x - y); start = null;
+    if (h.bucket_us <= 1e6 && a === b) return;
+    read(); state.from = time(h.start + a * h.bucket_us); state.to = time(h.start + (b + 1) * h.bucket_us); go();
+  };
+  svg.onpointerleave = () => { if (start === null) { $("tip").hidden = true; sel.setAttribute("width", 0); } };
+  $("charttable").replaceChildren(table(["Start (UTC)", "Events"], h.counts.map((c, i) => [time(h.start + i * h.bucket_us), fmt(c)]).filter(r => r[1] !== "0")));
+}
+let rz; addEventListener("resize", () => { clearTimeout(rz); rz = setTimeout(() => chart && !$("search").hidden && drawChart(chart), 150); });
+
+function table(cols, rows) {
+  return el("table", "", el("thead", "", el("tr", "", ...cols.map(c => el("th", "", c)))),
+    el("tbody", "", ...rows.map(r => el("tr", "", ...r.map(c => el("td", typeof c === "number" ? "num" : "", c === null ? "" : String(c)))))));
+}
+
+// ---- sql and export
+let sqlAbort;
+async function runSql() {
+  sqlAbort?.abort(); sqlAbort = new AbortController();
+  const s = $("sqlstatus"), t0 = performance.now(); s.className = "muted"; s.textContent = "Running…";
+  try {
+    const t = await api("sql", { sql: $("sqltext").value }, sqlAbort.signal);
+    $("out").replaceChildren(table(t.columns, t.rows));
+    s.textContent = `${fmt(t.rows.length)} rows in ${((performance.now() - t0) / 1000).toFixed(1)}s` + (t.truncated ? ". Only the first 1,000 are shown; export for all" : "");
+  } catch (e) { if (e.name !== "AbortError") { s.className = "error"; s.textContent = e.message; } }
+}
+const download = p => { const a = el("a"); a.href = "/api/export?" + new URLSearchParams(p); a.download = ""; a.click(); };
+$("run").onclick = runSql;
+$("sqltext").onkeydown = e => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) runSql(); };
+$("sqlcsv").onclick = () => download({ sql: $("sqltext").value, format: "csv" });
+$("fromsearch").onclick = () => { $("sqltext").value = lastSql.replace(/ (FROM|WHERE|ORDER BY|LIMIT) /g, "\n$1 "); };
+document.querySelectorAll("[data-export]").forEach(b => b.onclick = () => {
+  download(Object.fromEntries(Object.entries({ q: state.q, from: state.from, to: state.to, format: b.dataset.export }).filter(([, v]) => v)));
+});
+
+// ---- chrome
+function tab(name) {
+  document.querySelectorAll("[data-tab]").forEach(b => { const on = b.dataset.tab === name; b.setAttribute("aria-selected", on); $(b.dataset.tab).hidden = !on; });
+  if (name === "sources") loadInfo();
+}
+document.querySelectorAll("[data-tab]").forEach(b => b.onclick = () => tab(b.dataset.tab));
+async function loadInfo() {
+  info = await api("info");
+  $("case").textContent = info.case; $("case").title = info.case;
+  $("stats").textContent = `${fmt(info.events)} events`; $("help").textContent = info.help;
+  $("srcinfo").textContent = `${fmt(info.sources.length)} files, ${info.min_time ?? "?"} to ${info.max_time ?? "?"} UTC. ${fmt(info.undated)} events have no timestamp. Parsed as: ` +
+    Object.entries(info.parsers).map(([k, v]) => `${k} (${fmt(v)})`).join(", ");
+  $("srctable").replaceChildren(table(["File", "Events", "Bytes", "SHA-256", "Ingested", "Zone", "Problem"],
+    info.sources.map(s => [s.path, s.events, s.size, s.sha256, s.ingested, s.timezone, s.error])));
+}
+$("form").onsubmit = e => { e.preventDefault(); read(); go(); };
+$("clear").onclick = () => { state = { q: "", from: "", to: "", oldest: false }; go(); };
+$("order").onclick = () => { read(); state.oldest = !state.oldest; go(); };
+$("helpbtn").onclick = () => { $("help").hidden = !$("help").hidden; $("helpbtn").setAttribute("aria-expanded", !$("help").hidden); };
+$("more").onclick = async () => {
+  $("more").disabled = true;
+  try { append((await api("search", { ...state, limit: PAGE, offset: shown }, abort.signal)).rows); }
+  catch (e) { if (e.name !== "AbortError") { $("status").className = "error"; $("status").textContent = e.message; } }
+  $("more").disabled = false;
+};
+function fromHash() {
+  const p = new URLSearchParams(location.hash.slice(1));
+  state = { q: p.get("q") || "", from: p.get("from") || "", to: p.get("to") || "", oldest: p.get("oldest") === "true" };
+}
+onpopstate = () => { fromHash(); go(false); };
+tab("search"); fromHash();
+loadInfo().then(() => go(false), e => { $("status").className = "error"; $("status").textContent = e.message; });
+</script>
+</body>
+</html>

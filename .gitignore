@@ -1,0 +1,10 @@
+/target
+
+# This tool handles evidence: keep logs, cases and exports out of the repository
+*.log
+*.parquet
+*.ndjson
+*.csv
+case.json
+/cases/
+/THIRD-PARTY-LICENSES.txt
