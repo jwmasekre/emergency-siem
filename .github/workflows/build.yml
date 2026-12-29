@@ -44,6 +44,9 @@ jobs:
           "$exe" search smoke 'action=deny' -f raw | grep alice
           printf 'title: Smoke rule\ndetection:\n  s: {action: DENY}\n  condition: s\n' > rule.yml
           "$exe" detect smoke rule.yml | grep 'Smoke rule'
+          printf '192.0.2[.]77\tc2\nbad[.]example\tloader\n' > iocs.txt
+          echo '<13>Jul  4 12:00:01 host app[1]: lookup www.bad.example' > logs/b.log && "$exe" ingest smoke logs
+          "$exe" ioc smoke iocs.txt | grep 'bad.example.*loader.*1'
           "$exe" generate made --size 20MB --plant needle-123 --plant-count 3
           "$exe" ingest smoke made --index
           test "$("$exe" search smoke 'has needle-123' -f raw | grep -c needle-123)" = 3

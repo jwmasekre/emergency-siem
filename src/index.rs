@@ -17,12 +17,13 @@ use datafusion::arrow::array::{Array, AsArray};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::parquet::arrow::ProjectionMask;
 use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub const BLOCK_ROWS: usize = 1024;
 const MIN_TERM: usize = 3;
@@ -175,6 +176,10 @@ pub enum Need {
     Dotted(How, Vec<u8>),
     /// An address in this range.
     Addr(Target),
+    /// An address in any of these, which are too many to look up one at a time.
+    Nets(Arc<Vec<Target>>),
+    /// Any of many combinations of terms.
+    Keys(Arc<Keys>),
     /// `_time` within these bounds, inclusive.
     Time(i64, i64),
     /// No `_time`.
@@ -183,7 +188,55 @@ pub enum Need {
     Any(Vec<Need>),
 }
 
+/// Exact dictionary entries to look up together: any of `any`, each needing all of its entries.
+#[derive(Debug, Default, PartialEq)]
+pub struct Keys {
+    keys: BTreeMap<Vec<u8>, usize>,
+    any: Vec<Vec<usize>>,
+}
+
+impl Keys {
+    fn add(&mut self, all: Vec<Vec<u8>>) {
+        let all = all.into_iter().map(|k| {
+            let n = self.keys.len();
+            *self.keys.entry(k).or_insert(n)
+        });
+        let all = all.collect();
+        self.any.push(all);
+    }
+
+    pub fn address(&mut self, a: Addr) {
+        self.add(vec![key(a)]);
+    }
+
+    /// Entries of a line containing `text` with no letters or digits touching it. `numbers`: whether
+    /// dotted digits in it are complete. Returns false if nothing in the text is indexed.
+    pub fn text(&mut self, text: &str, numbers: bool) -> bool {
+        let (mut b, mut all) = (vec![], vec![]);
+        fold(text, &mut b);
+        terms(&b, |t| {
+            if numbers || t[0] != DOTTED {
+                pieces(t, |p| all.push(p.to_vec()));
+            }
+        });
+        if numbers {
+            addr::find(text, |a| all.push(key(a)));
+        }
+        let some = !all.is_empty();
+        self.add(all);
+        some
+    }
+}
+
 impl Need {
+    pub fn keys(k: Keys) -> Need {
+        if k.any.is_empty() { Need::Any(vec![]) } else { Need::Keys(Arc::new(k)) }
+    }
+
+    pub fn nets(v: Vec<Target>) -> Need {
+        if v.len() > 50 { Need::Nets(Arc::new(v)) } else { Need::Any(v.into_iter().map(Need::Addr).collect()) }
+    }
+
     pub fn all(parts: impl IntoIterator<Item = Need>) -> Need {
         let mut v = Vec::new();
         for p in parts {
@@ -211,7 +264,7 @@ impl Need {
             Need::Anything | Need::Time(..) | Need::Undated => 0,
             Need::Term(How::Exact, _) => 1,
             Need::Term(How::Prefix, _) => 2,
-            Need::Addr(_) | Need::Dotted(..) => 2,
+            Need::Addr(_) | Need::Dotted(..) | Need::Nets(_) | Need::Keys(_) => 2,
             Need::Term(..) => 4,
             Need::All(v) => v.iter().map(Need::cost).min().unwrap_or(0),
             Need::Any(v) => v.iter().map(Need::cost).max().unwrap_or(0),
@@ -270,7 +323,7 @@ impl Need {
 
     pub fn uses_terms(&self) -> bool {
         match self {
-            Need::Term(..) | Need::Dotted(..) | Need::Addr(_) => true,
+            Need::Term(..) | Need::Dotted(..) | Need::Addr(_) | Need::Nets(_) | Need::Keys(_) => true,
             Need::All(v) | Need::Any(v) => v.iter().any(Need::uses_terms),
             _ => false,
         }
@@ -684,9 +737,9 @@ impl Index {
 
     /// Visit terms in groups `from..to`, unioning the postings of those `f` accepts.
     fn collect(&self, from: usize, to: usize, f: impl Fn(&[u8]) -> bool) -> Result<Blocks> {
-        let mut found = Blocks::none(self.blocks);
+        let mut found = [Some(Blocks::none(self.blocks))];
         if from >= to {
-            return Ok(found);
+            return Ok(Blocks::none(self.blocks));
         }
         let base = self.groups[from].at;
         let own;
@@ -699,28 +752,91 @@ impl Index {
             own = self.read(base, self.group_end(to - 1))?;
             &own
         };
-        let mut term = Vec::with_capacity(MAX_TERM);
         for i in from..to {
-            let g = &self.groups[i];
-            let range = g.at.wrapping_sub(base) as usize..self.group_end(i).wrapping_sub(base) as usize;
-            let bytes = data.get(range).context("bad group position")?;
-            ensure!(crc32fast::hash(bytes) == g.crc, "checksum mismatch");
-            let mut c = Cursor(bytes);
-            term.clear();
-            while !c.0.is_empty() {
-                let head = c.take(2)?;
-                ensure!(head[0] as usize <= term.len(), "bad term");
-                term.truncate(head[0] as usize);
-                term.extend_from_slice(c.take(head[1] as usize)?);
-                if f(&term) {
-                    c.postings(&mut found)?;
-                } else {
+            let range = self.groups[i].at.wrapping_sub(base) as usize..self.group_end(i).wrapping_sub(base) as usize;
+            self.group(i, data.get(range).context("bad group position")?, |t| f(t).then_some(0), &mut found)?;
+        }
+        let [found] = found;
+        Ok(found.expect("set above"))
+    }
+
+    /// Visit the terms of group `i`, adding postings to whichever of `found` `f` picks for a term, if any.
+    fn group(&self, i: usize, bytes: &[u8], mut f: impl FnMut(&[u8]) -> Option<usize>, found: &mut [Option<Blocks>]) -> Result<()> {
+        ensure!(crc32fast::hash(bytes) == self.groups[i].crc, "checksum mismatch");
+        let mut term = Vec::with_capacity(MAX_TERM);
+        let mut c = Cursor(bytes);
+        while !c.0.is_empty() {
+            let head = c.take(2)?;
+            ensure!(head[0] as usize <= term.len(), "bad term");
+            term.truncate(head[0] as usize);
+            term.extend_from_slice(c.take(head[1] as usize)?);
+            match f(&term) {
+                Some(n) => c.postings(found[n].get_or_insert_with(|| Blocks::none(self.blocks)))?,
+                None => {
                     let n = c.varint()? as usize;
                     c.take(n)?;
                 }
             }
         }
-        Ok(found)
+        Ok(())
+    }
+
+    /// Look up many entries, reading each part of the dictionary at most once.
+    fn keys(&self, k: &Keys) -> Result<Blocks> {
+        let mut found: Vec<Option<Blocks>> = vec![None; k.keys.len()];
+        let mut keys = k.keys.iter().peekable();
+        while let Some((first, _)) = keys.peek() {
+            let Some(g) = self.groups.partition_point(|g| *g.first <= first[..]).checked_sub(1) else {
+                keys.next(); // before the first entry
+                continue;
+            };
+            let mut here = vec![];
+            while let Some(k) = keys.next_if(|(k, _)| self.groups.get(g + 1).is_none_or(|n| k[..] < *n.first)) {
+                here.push(k);
+            }
+            let bytes = self.read(self.groups[g].at, self.group_end(g))?;
+            // both are sorted
+            let mut at = 0;
+            self.group(g, &bytes, |t| {
+                while here.get(at).is_some_and(|(k, _)| k[..] < *t) {
+                    at += 1;
+                }
+                let (_, i) = here.get(at).filter(|(k, _)| k[..] == *t)?;
+                Some(**i)
+            }, &mut found)?;
+        }
+        let mut out = Blocks::none(self.blocks);
+        for all in &k.any {
+            let mut parts = all.iter().map(|i| found[*i].as_ref());
+            if let Some(Some(first)) = parts.next() {
+                let mut b = first.clone();
+                if parts.all(|p| p.map(|p| b.intersect(p)).is_some()) {
+                    out.union(&b);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn nets(&self, v: &[Target]) -> Result<Blocks> {
+        let mut out = Blocks::none(self.blocks);
+        for kind in [V4, V6] {
+            // sorted and merged, so that one look tells whether an address is in any of them
+            let mut r: Vec<(Vec<u8>, Vec<u8>)> = v.iter().map(|t| (key(t.lo), key(t.hi))).filter(|r| r.0[0] == kind).collect();
+            r.sort();
+            r.dedup_by(|b, a| {
+                let joined = b.0 <= a.1;
+                if joined && b.1 > a.1 {
+                    a.1 = std::mem::take(&mut b.1);
+                }
+                joined
+            });
+            if let (Some(a), Some(z)) = (r.first(), r.last()) {
+                let within = |x: &[u8]| r.partition_point(|n| n.0[..] <= *x).checked_sub(1).is_some_and(|i| *x <= r[i].1[..]);
+                out.union(&self.range(&a.0, &z.1, within)?);
+            }
+        }
+        Ok(out)
     }
 
     /// Groups that can hold terms in `lo..hi` (`hi` None = no upper bound).
@@ -786,6 +902,8 @@ impl Index {
                 self.collect(a, b, |x| x.len() >= t.len() && finder.find(x).is_some())?
             }
             Need::Dotted(how, t) => self.dotted(*how, t)?,
+            Need::Nets(v) => self.nets(v)?,
+            Need::Keys(k) => self.keys(k)?,
             Need::Addr(t) => self.range(&key(t.lo), &key(t.hi), |_| true)?,
             Need::All(v) => {
                 let mut out = Blocks::full(self.blocks);

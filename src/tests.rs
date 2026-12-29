@@ -520,8 +520,8 @@ async fn newest_first_returns_the_same_events() {
     let day = |s| Some(crate::timeparse::user_input(s).unwrap());
     let filters = [
         q(""), q("n=777"), q("action=deny"), q("n=(1,2,5,6)"), q("nosuchthing"), q("x=*"), q("_time>=2031-01-01"),
-        Filter { q: "action=deny".into(), from: day("2026-07-04 12:10:00"), to: day("2026-07-04 14:00:00"), rule: None },
-        Filter { q: "".into(), from: day("2030-01-01"), to: None, rule: None },
+        Filter { q: "action=deny".into(), from: day("2026-07-04 12:10:00"), to: day("2026-07-04 14:00:00"), ..q("") },
+        Filter { q: "".into(), from: day("2030-01-01"), ..q("") },
     ];
     for index in [false, true] {
         if index {
@@ -648,4 +648,87 @@ async fn correlations() {
     let rules = sigma("title: c\ncorrelation: {type: event_count, rules: [nope], timespan: 1s, condition: {gte: 1}}");
     let r = crate::detect::run(&e, &rules, &q(""), None, |_, _| {}).await.unwrap();
     assert!(r.not_applicable[0].1.contains("isn't loaded: nope"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn indicators() {
+    use crate::ioc;
+    let d = Dir::new();
+    let mut log = lines(0..60_000);
+    for (i, l) in [
+        "dns query: www.Evil.example from 10.9.0.1",
+        "dns query: notevil.example evil.example.org",
+        "GET /r?u=http%3A%2F%2Fevil.example%2Fx and %2f203.0.113.9 or %20203.0.113.8",
+        r#"{"msg":"visited\tevil.example","x":1}"#,
+        "dns (3)www(4)evil(7)example(0)",
+        "peer 2001:0DB8:0:0:0:0:0:1 and ::ffff:203.0.113.9",
+        "short t.co here",
+        "ptr 9.8.7.6.5.evil.test q 1.2.3.4.dead.test",
+        "xn--bcher-kva.example B\u{fc}cher.example",
+        "2001:db8:7::1 no time",
+    ]
+    .iter()
+    .enumerate()
+    {
+        log += l;
+        log.push('\n');
+        log += &lines(60_000 + i * 3000..63_000 + i * 3000);
+    }
+    d.write("a.log", log);
+    d.ingest();
+    let small = "evil[.]example\tc2\n203.0.113[.]9\tloader\n203.0.113.8\n10.0.3.7\n10.9.0.0/16\n2001:db8::1\n2001:db8:7::/48\nb\u{fc}cher.example\n8.7.6.5.evil.test\n3.4.dead.test\nnope.example";
+    let short = format!("{small}\nt.co");
+    // enough of them to take the paths meant for long lists
+    let long = format!("{small}\n{}", (0..9000).map(|i| format!("192.168.{}.{}\nhost{i}.nowhere.test\n172.{}.{}.0/24\n", i / 250, i % 250, 16 + i % 16, i / 16 % 256)).collect::<String>());
+    let want = [
+        ("evil.example", 4), ("203.0.113.9", 2), ("203.0.113.8", 1), ("10.0.3.7", 0), ("10.9.0.0/16", 1), ("2001:db8::1", 1),
+        ("2001:db8:7::/48", 1), ("b\u{fc}cher.example", 1), ("8.7.6.5.evil.test", 1), ("3.4.dead.test", 1),
+    ];
+    let mut before = vec![];
+    for indexed in [false, true] {
+        if indexed {
+            d.index();
+        }
+        let e = d.engine();
+        for (n, text) in [small, &short, &long].into_iter().enumerate() {
+            let mut l = ioc::List::default();
+            l.add_text("t", text);
+            assert!(l.problems.is_empty(), "{:?}", l.problems);
+            let key = ioc::register(l.into()).unwrap();
+            let r = ioc::run(&e, &key, &q("")).await.unwrap();
+            for (name, want) in want {
+                let want = if name == "10.0.3.7" { (0..90_000).filter(|i| i / 256 % 256 == 3 && i % 256 == 7).count() as u64 } else { want };
+                let h = r.hits.iter().find(|h| h.name == name).unwrap_or_else(|| panic!("{name} not found, list {n}, index {indexed}"));
+                assert_eq!(h.count, want, "{name}, list {n}, index {indexed}");
+                let f = Filter { ioc: Some(h.key.clone()), ..q("") };
+                let rows = e.search(&f, &[], 5000, 0, false).await.unwrap();
+                assert_eq!(rows.len() as u64, want, "{name}");
+                assert!(rows.iter().all(|r| r["_ioc"].as_str().unwrap().starts_with(name)), "{name}");
+            }
+            assert_eq!(r.hits.iter().any(|h| h.name == "t.co"), n == 1);
+            assert_eq!(r.hits.len(), want.len() + usize::from(n == 1));
+            let f = Filter { ioc: Some(key.clone()), ..q("") };
+            assert_eq!(e.histogram(&f, 10).await.unwrap().total, r.events);
+            let raw = e.search(&f, &["_raw".into()], 5, 0, false).await.unwrap();
+            assert!(raw.iter().all(|r| r.len() == 1), "raw output stays as it was");
+            let none = ioc::run(&e, &key, &q("action=deny n=1")).await.unwrap();
+            assert_eq!((none.events, none.hits.len()), (0, 0));
+            let all = serde_json::to_string(&r.hits.iter().map(|h| (&h.name, h.count, &h.first, &h.last)).collect::<Vec<_>>()).unwrap();
+            if indexed { assert_eq!(before[n], all) } else { before.push(all) }
+        }
+        // the index is really used, except where a name is too short for it
+        let plan = |k: String| { let e = &e; async move { e.sql(&format!("EXPLAIN SELECT _raw FROM events WHERE ioc_match(_raw, '{k}')"), 99).await.map(|t| format!("{:?}", t.rows)) } };
+        let mut l = ioc::List::default();
+        l.add_text("t", "nope.example\n192.0.2.200");
+        let plan = plan(ioc::register(l.into()).unwrap()).await.unwrap();
+        assert_eq!(plan.contains("EmptyExec"), indexed, "{plan}");
+    }
+    let e = d.engine();
+    for bad in ["999999", "1:99999999", "x'; DROP", ""] {
+        assert!(e.search(&Filter { ioc: Some(bad.into()), ..q("") }, &[], 5, 0, false).await.is_err());
+    }
+    let mut u16le = vec![0xff, 0xfe];
+    u16le.extend("evil[.]example\tc2\r\n".encode_utf16().flat_map(u16::to_le_bytes));
+    let l = ioc::List::load(&[d.write("l.txt", u16le)]).unwrap();
+    assert_eq!((l.iocs[0].name.as_str(), l.iocs[0].label.as_str()), ("evil.example", "c2"));
 }

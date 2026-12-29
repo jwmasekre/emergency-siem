@@ -3,6 +3,7 @@
 use crate::engine::{Engine, Filter, Histogram, Table, cell};
 use crate::export::{printable, thousands};
 use crate::detect::{self, Report};
+use crate::ioc;
 use crate::sigma::{Level, Rules};
 use crate::{query, timeparse};
 use anyhow::Result;
@@ -25,6 +26,7 @@ enum Update {
     Fields(u64, Result<Vec<(String, u64)>>),
     Top(u64, String, Result<Table>),
     Detect(u64, Result<Report>),
+    Iocs(u64, Result<ioc::Report>),
 }
 
 /// Overlays, innermost last.
@@ -34,6 +36,8 @@ enum Popup {
     Values(String, Option<Table>, ListState),
     /// Results of the detection rules.
     Detect(Option<Report>, ListState),
+    /// Which indicators were found.
+    Iocs(Option<ioc::Report>, ListState),
     Help(u16),
 }
 
@@ -50,6 +54,10 @@ struct App {
     rules: Arc<Rules>,
     /// Showing only what this detection rule matches: its title, and SQL.
     rule: Option<(String, String)>,
+    /// Key of the loaded indicators, if any.
+    iocs: Option<String>,
+    /// Showing only events with one of them: what it is, and its key.
+    ioc: Option<(String, String)>,
     tx: mpsc::Sender<Update>,
     rt: tokio::runtime::Handle,
     /// Query, from, to
@@ -72,8 +80,9 @@ struct App {
 
 const PAGE: usize = 200;
 
-pub fn run(engine: Engine, rules: Rules) -> Result<()> {
-    let (mut app, rx) = App::new(engine, rules);
+pub fn run(engine: Engine, rules: Rules, iocs: ioc::List) -> Result<()> {
+    let iocs = if iocs.iocs.is_empty() { None } else { Some(ioc::register(iocs.into())?) };
+    let (mut app, rx) = App::new(engine, rules, iocs);
     let mut term = ratatui::try_init()?; // also restores the terminal on panic
     let r = app.main_loop(&mut term, &rx);
     ratatui::restore();
@@ -100,12 +109,14 @@ fn movement(k: KeyCode) -> Option<isize> {
 }
 
 impl App {
-    fn new(engine: Engine, rules: Rules) -> (Self, mpsc::Receiver<Update>) {
+    fn new(engine: Engine, rules: Rules, iocs: Option<String>) -> (Self, mpsc::Receiver<Update>) {
         let (tx, rx) = mpsc::channel();
         let mut app = App {
             engine: Arc::new(engine),
             rules: Arc::new(rules),
             rule: None,
+            iocs,
+            ioc: None,
             tx,
             rt: tokio::runtime::Handle::current(),
             inputs: Default::default(),
@@ -148,6 +159,7 @@ impl App {
         let [q, from, to] = &self.inputs;
         let f = match Filter::new(q, Some(from), Some(to)).and_then(|mut f| {
             f.rule = self.rule.as_ref().map(|r| r.1.clone());
+            f.ioc = self.ioc.as_ref().map(|r| r.1.clone());
             self.engine.refresh()?;
             self.engine.condition(&f).map(|_| f)
         }) {
@@ -227,9 +239,22 @@ impl App {
         });
     }
 
+    fn open_iocs(&mut self) {
+        let Some(key) = self.iocs.clone() else {
+            self.error = Some("no indicators loaded; start with: tui CASE --ioc LIST".into());
+            return;
+        };
+        self.popups.push(Popup::Iocs(None, ListState::default().with_selected(Some(0))));
+        let f = Filter { ioc: None, ..self.filter.clone() };
+        let (e, tx, id) = (self.engine.clone(), self.tx.clone(), self.generation);
+        self.side_task(async move {
+            let _ = tx.send(Update::Iocs(id, ioc::run(&e, &key, &f).await));
+        });
+    }
+
     fn update(&mut self, u: Update) {
         let id = match &u {
-            Update::Rows(i, _) | Update::Hist(i, _) | Update::Fields(i, _) | Update::Top(i, _, _) | Update::Detect(i, _) => *i,
+            Update::Rows(i, _) | Update::Hist(i, _) | Update::Fields(i, _) | Update::Top(i, _, _) | Update::Detect(i, _) | Update::Iocs(i, _) => *i,
         };
         if id != self.generation {
             return;
@@ -258,6 +283,13 @@ impl App {
             Update::Detect(_, r) => r
                 .map(|r| {
                     if let Some(Popup::Detect(slot, _)) = self.popups.last_mut() {
+                        *slot = Some(r);
+                    }
+                })
+                .err(),
+            Update::Iocs(_, r) => r
+                .map(|r| {
+                    if let Some(Popup::Iocs(slot, _)) = self.popups.last_mut() {
                         *slot = Some(r);
                     }
                 })
@@ -307,16 +339,18 @@ impl App {
         }
         match k.code {
             KeyCode::Char('q') => return false,
-            KeyCode::Char('/') | KeyCode::Char('i') => self.edit(Focus::Query),
+            KeyCode::Char('/') => self.edit(Focus::Query),
             KeyCode::Tab => self.edit(Focus::Query),
             KeyCode::Char('t') => self.edit(Focus::From),
             KeyCode::Char('f') => self.open_fields(),
             KeyCode::Char('d') => self.open_detections(),
+            KeyCode::Char('i') => self.open_iocs(),
             KeyCode::Char('?') => self.popups.push(Popup::Help(0)),
             KeyCode::Char('r') => self.search(),
             KeyCode::Char('x') => {
                 self.inputs = Default::default();
                 self.rule = None;
+                self.ioc = None;
                 self.search();
             }
             KeyCode::Char('o') => {
@@ -404,6 +438,7 @@ impl App {
                 Popup::Fields(v, s) => step(s, v.as_ref().map_or(0, Vec::len), by),
                 Popup::Values(_, v, s) => step(s, v.as_ref().map_or(0, |t| t.rows.len()), by),
                 Popup::Detect(v, s) => step(s, v.as_ref().map_or(0, |r| r.hits.len()), by),
+                Popup::Iocs(v, s) => step(s, v.as_ref().map_or(0, |r| r.hits.len()), by),
                 Popup::Help(n) => *n = n.saturating_add_signed(by.clamp(-20, 20) as i16).min(40),
             }
             return;
@@ -419,6 +454,16 @@ impl App {
                     }
                     Err(e) => self.error = Some(e.to_string()),
                 }
+            }
+            return;
+        }
+        if let Popup::Iocs(r, s) = p {
+            let hit = r.as_ref().and_then(|r| r.hits.get(s.selected()?));
+            if let (KeyCode::Enter, Some(h)) = (k, hit) {
+                let label = if h.label.is_empty() { String::new() } else { format!(" ({})", h.label) };
+                self.ioc = Some((format!("{}{label}", h.name), h.key.clone()));
+                self.popups.clear();
+                self.search();
             }
             return;
         }
@@ -438,6 +483,10 @@ impl App {
             },
             _ => return,
         };
+        // worked out for this search, not a field of the case
+        if matches!(field.as_str(), "_ioc" | "_ioc_found") {
+            return;
+        }
         match (k, value) {
             (KeyCode::Char('+' | '='), Some(v)) => self.add_filter(&field, &v, "="),
             (KeyCode::Char('-'), Some(v)) => self.add_filter(&field, &v, "!="),
@@ -514,6 +563,9 @@ impl App {
         if let Some((title, _)) = &self.rule {
             block = block.title(Span::styled(format!(" detected: {} (x to clear) ", short(title, 80)), Style::new().fg(Color::Yellow)));
         }
+        if let Some((title, _)) = &self.ioc {
+            block = block.title(Span::styled(format!(" with {} (x to clear) ", short(title, 80)), Style::new().fg(Color::Yellow)));
+        }
         if empty {
             f.render_widget(Paragraph::new("No events match.").block(block), body);
         } else {
@@ -533,10 +585,10 @@ impl App {
             Some(Popup::Detail(..)) => "+ only this value   - exclude it   t top values   Esc back",
             Some(Popup::Fields(..)) => "Enter top values   Esc back",
             Some(Popup::Values(..)) => "+ only this value   - exclude it   Esc back",
-            Some(Popup::Detect(..)) => "Enter show its events   Esc back",
+            Some(Popup::Detect(..) | Popup::Iocs(..)) => "Enter show its events   Esc back",
             Some(Popup::Help(_)) => "Esc back",
             None if self.focus != Focus::Results => "Enter search   Tab next box   Ctrl+U clear   Esc cancel",
-            None => "/ search   t time   f fields   d detections   Enter details   o order   x reset   r refresh   ? help   q quit",
+            None => "/ search   t time   f fields   d detections   i indicators   Enter details   o order   x reset   r refresh   ? help   q quit",
         };
         f.render_widget(Line::styled(hint, dim), keys);
 
@@ -600,6 +652,19 @@ impl App {
                     None => vec![Line::raw(format!("Nothing found. {} rules can't apply to this case, {} couldn't be used.", d.not_applicable.len(), d.problems.len()))],
                 };
                 f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }).block(block(" Details ".into())), full);
+            }
+            Popup::Iocs(None, _) => f.render_widget(Paragraph::new("looking…").block(block(" Indicators ".into())), r),
+            Popup::Iocs(Some(d), s) => {
+                let day = |t: &Option<String>| t.as_ref().map_or("undated".into(), |t| t.chars().take(19).collect::<String>());
+                let items = d.hits.iter().map(|h| {
+                    ListItem::new(Line::from(vec![
+                        Span::raw(format!("{:<40} {:>13}  ", short(&h.name, 40), thousands(h.count))),
+                        Span::styled(format!("{:<20} {:<20} ", day(&h.first), day(&h.last)), dim),
+                        Span::styled(short(&h.label, wide.saturating_sub(99).max(10)), Style::new().fg(Color::Yellow)),
+                    ]))
+                });
+                let title = format!(" Indicators: {} of {} found, in {} events ", d.hits.len(), thousands((d.hits.len() + d.unseen.len()) as u64), thousands(d.events));
+                f.render_stateful_widget(List::new(items).block(block(title)).highlight_style(selected()), r, s);
             }
             Popup::Fields(None, _) | Popup::Values(_, None, _) => {
                 f.render_widget(Paragraph::new("counting…").block(block(" Fields ".into())), r)
@@ -665,7 +730,11 @@ mod tests {
         d.ingest();
         let mut rules = Rules { map: crate::sigma::Mapping::load(None).unwrap(), ..Default::default() };
         rules.add_text("r.yml", "title: Denied things\nlevel: high\ndetection: {s: {action: DENY}, condition: s}");
-        let (mut app, rx) = App::new(d.engine(), rules);
+        let (mut app, rx) = {
+            let mut l = ioc::List::default();
+            l.add_text("t", "10.0.0[.]7\tc2 box\n9.9.9.9");
+            App::new(d.engine(), rules, Some(ioc::register(l.into()).unwrap()))
+        };
         let mut term = Terminal::new(TestBackend::new(140, 40)).unwrap();
         let mut screen = |app: &mut App, want: &str| {
             for _ in 0..500 {
@@ -719,6 +788,19 @@ mod tests {
         press(&mut app, "\n");
         let s = screen(&mut app, " 100 events");
         assert!(s.contains("detected: Denied things"));
+        press(&mut app, "x");
+        screen(&mut app, "1,001 events");
+        press(&mut app, "i");
+        screen(&mut app, "1 of 2 found");
+        press(&mut app, "\n");
+        let s = screen(&mut app, " 1 events");
+        assert!(s.contains("with 10.0.0.7 (c2 box)"));
+        press(&mut app, "\n");
+        app.key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        screen(&mut app, " _ioc ");
+        press(&mut app, "+t");
+        assert!(app.popups.len() == 1 && app.inputs[0].is_empty());
+        press(&mut app, "\u{1b}");
         press(&mut app, "x");
         screen(&mut app, "1,001 events");
         press(&mut app, "/nope=1\n");

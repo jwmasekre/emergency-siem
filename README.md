@@ -136,6 +136,36 @@ correlation:
 Not supported: the old `| count()` conditions, regular expressions with lookaround, and Sigma filters. Rules
 that use them are reported, not skipped silently.
 
+## Indicators (addresses and domains)
+
+Got a list of bad addresses and domains? Look for all of them at once:
+
+```
+emergency-siem ioc    mycase iocs.txt                    # each one's label, event count, first and last time seen
+emergency-siem search mycase --ioc iocs.txt -o hits.csv  # the events; the _ioc column says what was found, and its label
+emergency-siem top    mycase src_ip --ioc iocs.txt       # which machines were involved (also: hist, fields)
+emergency-siem serve  mycase --ioc iocs.txt              # Indicators tab, where you can also paste a list (`tui` too: press i)
+```
+
+One indicator per line, with an optional label after a tab, comma, semicolon, `|` or space:
+
+```
+1.2.3[.]4	c2
+hxxps://cybercrime[.]net	loader
+2001:db8::1
+198.51.100.0/24	scanner
+```
+
+* IPv4, IPv6, networks and domains, defanged or not: `[.]` `(.)` `[dot]` `\.` `[:]` `hxxp://`. Lines starting with `#`
+  are skipped. If an indicator isn't in the first column, the first column that holds one is used.
+* **A domain also finds its subdomains:** `evil.com` finds `www.evil.com`, but not `notevil.com` or `evil.com.au`.
+  IPv6 addresses match in any spelling.
+* A port is ignored (`1.2.3.4:443` finds any port). A link to one page is skipped, since its host may be a legitimate
+  site: list the host yourself if you want it. Hashes and email addresses are skipped too. Skipped lines are reported.
+* Domains and single IPv4 addresses are also found inside encoded links (`u=http%3A%2F%2Fevil.com`), and domains
+  in Windows DNS debug logs (`(4)evil(3)com(0)`).
+* `--all` lists the ones that weren't found. That only means they aren't in these logs.
+
 ## Commands
 
 | Old option | Now |
@@ -193,6 +223,7 @@ ranges, not real hosts. It refuses to fill the disk or overwrite files.
 | `src/addr.rs` | finding addresses in text |
 | `src/index.rs` `scan.rs` | the optional term index, and using it to skip data |
 | `src/sigma.rs` `detect.rs` `like.rs` | Sigma rules to SQL, running them, and matching many patterns at once |
+| `src/ioc.rs` | lists of addresses and domains: reading, matching and counting |
 | `src/generate.rs` | synthetic logs |
 | `src/query.rs` `engine.rs` | search language to SQL, and execution (DataFusion) |
 | `src/main.rs` `tui.rs` `web.rs` `web/index.html` | the three interfaces |

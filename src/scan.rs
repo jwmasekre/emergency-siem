@@ -251,6 +251,9 @@ fn need(e: &Expr) -> Need {
                 Some(Ok(p)) => Need::any(p.iter().map(|p| like(p))),
                 _ => Need::Anything,
             },
+            ("ioc_match", [Expr::Column(c), v]) if c.name == "_raw" => {
+                text(v).and_then(|k| crate::ioc::get(k).ok()).map_or(Need::Anything, |s| s.need())
+            }
             _ => Need::Anything,
         },
         _ => Need::Anything,

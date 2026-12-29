@@ -6,6 +6,7 @@ mod export;
 mod generate;
 mod index;
 mod ingest;
+mod ioc;
 mod like;
 mod parse;
 mod query;
@@ -116,11 +117,38 @@ enum Cmd {
         #[command(flatten)]
         out: OutArgs,
     },
+    /// Look for a list of IP addresses, networks and domains
+    ///
+    /// One per line, with an optional label after a tab, comma or space. Defanged ones like
+    /// 192.0.2[.]4 and hxxp://bad[.]example are fine. A domain also finds its subdomains.
+    /// To see the events: search CASE --ioc LIST
+    Ioc {
+        case: PathBuf,
+        #[arg(required = true)]
+        lists: Vec<PathBuf>,
+        /// Only look at events matching this search
+        #[arg(long, short = 'q', default_value = "", allow_hyphen_values = true)]
+        query: String,
+        /// Events at or after this time (UTC)
+        #[arg(long)]
+        from: Option<String>,
+        /// Events before this time (UTC)
+        #[arg(long)]
+        to: Option<String>,
+        /// Also list the indicators that weren't found
+        #[arg(long)]
+        all: bool,
+        #[command(flatten)]
+        out: OutArgs,
+    },
     /// Browse a case in the web browser (this machine only)
     Serve {
         case: PathBuf,
         #[command(flatten)]
         sigma: SigmaArgs,
+        /// List of addresses and domains to look for (can be repeated; see `ioc`)
+        #[arg(long, value_name = "LIST")]
+        ioc: Vec<PathBuf>,
         #[arg(long, default_value_t = 7514)]
         port: u16,
     },
@@ -129,6 +157,9 @@ enum Cmd {
         case: PathBuf,
         #[command(flatten)]
         sigma: SigmaArgs,
+        /// List of addresses and domains to look for (can be repeated; see `ioc`)
+        #[arg(long, value_name = "LIST")]
+        ioc: Vec<PathBuf>,
     },
     /// Print or export matching events
     Search {
@@ -291,6 +322,9 @@ struct FilterArgs {
     /// How Sigma's names correspond to yours (see `rules sigma-map`)
     #[arg(long, value_name = "FILE", requires = "sigma")]
     sigma_map: Option<PathBuf>,
+    /// Only events containing an address or domain from this list (can be repeated; see `ioc`)
+    #[arg(long, value_name = "LIST")]
+    ioc: Vec<PathBuf>,
 }
 
 impl FilterArgs {
@@ -303,8 +337,26 @@ impl FilterArgs {
             }
             f.rule = Some(detect::events_of_all(&r, &e.snapshot().columns)?);
         }
+        if !self.ioc.is_empty() {
+            f.ioc = Some(ioc::register(load_iocs(&self.ioc)?.into())?);
+        }
         Ok(f)
     }
+}
+
+fn load_iocs(paths: &[PathBuf]) -> Result<ioc::List> {
+    let l = ioc::List::load(paths)?;
+    const SHOW: usize = 20;
+    for (at, why) in l.problems.iter().take(SHOW) {
+        eprintln!("skipped {}: {}", printable(at), printable(why));
+    }
+    if l.problems.len() > SHOW {
+        eprintln!("... and {} more lines skipped", thousands((l.problems.len() - SHOW) as u64));
+    }
+    if !paths.is_empty() {
+        eprintln!("loaded {} indicator(s)", thousands(l.iocs.len() as u64));
+    }
+    Ok(l)
 }
 
 #[derive(Args)]
@@ -433,11 +485,28 @@ async fn run(cmd: Cmd) -> Result<()> {
             });
             print_report(&r.await?, &out, why)?;
         }
-        Cmd::Serve { case, sigma, port } => web::serve(open(&case)?, sigma.load()?, port).await?,
-        Cmd::Tui { case, sigma } => {
+        Cmd::Ioc { case, lists, query, from, to, all, out } => {
             let e = open(&case)?;
-            let rules = sigma.load()?;
-            tokio::task::block_in_place(|| tui::run(e, rules))?
+            let f = Filter::new(&query, from.as_deref(), to.as_deref())?;
+            let key = ioc::register(load_iocs(&lists)?.into())?;
+            let r = ioc::run(&e, &key, &f).await?;
+            let t = r.table(all);
+            if !t.rows.is_empty() || out.format() != Format::Table || out.output.is_some() {
+                emit(&t, &out)?;
+            }
+            eprintln!(
+                "{} of {} indicators found, in {} event(s){}",
+                thousands(r.hits.len() as u64),
+                thousands((r.hits.len() + r.unseen.len()) as u64),
+                thousands(r.events),
+                if all || r.unseen.is_empty() { "" } else { " (--all lists the rest too)" }
+            );
+        }
+        Cmd::Serve { case, sigma, ioc, port } => web::serve(open(&case)?, sigma.load()?, load_iocs(&ioc)?, port).await?,
+        Cmd::Tui { case, sigma, ioc } => {
+            let e = open(&case)?;
+            let (rules, iocs) = (sigma.load()?, load_iocs(&ioc)?);
+            tokio::task::block_in_place(|| tui::run(e, rules, iocs))?
         }
         Cmd::Search { case, filter, fields, limit, oldest, out } => {
             let e = open(&case)?;
@@ -745,7 +814,9 @@ mod cli_tests {
             "ingest c logs --index",
             "detect c rules more.zip --level high -q action=deny -f json",
             "search c action=deny --sigma r.yml",
-            "serve c --sigma a --sigma b --sigma-map m.yml",
+            "ioc c list.txt more.csv -q action=deny --all -o x.csv",
+            "top c src_ip --ioc list.txt",
+            "serve c --ioc list.txt --sigma a --sigma b --sigma-map m.yml",
         ] {
             Cli::try_parse_from(["x"].into_iter().chain(args.split(' '))).unwrap_or_else(|e| panic!("{args}: {e}"));
         }

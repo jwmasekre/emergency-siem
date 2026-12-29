@@ -2,6 +2,7 @@
 
 use crate::case::{BUILTIN, Case, Commit};
 use crate::index::Matcher;
+use crate::ioc;
 use crate::like::LikeAny;
 use crate::query::{self, ident};
 use crate::scan::Events;
@@ -72,6 +73,8 @@ pub struct Filter {
     pub to: Option<i64>,
     /// A detection rule, already turned into SQL. Never taken from outside as it is.
     pub rule: Option<String>,
+    /// Key of the indicators to look for (see `ioc`).
+    pub ioc: Option<String>,
 }
 
 impl Filter {
@@ -82,7 +85,7 @@ impl Filter {
                 .ok_or_else(|| anyhow!("can't read '{s}' as a time; try \"2026-07-04 12:55\"")),
             None => Ok(None),
         };
-        Ok(Self { q: q.to_string(), from: time(from)?, to: time(to)?, rule: None })
+        Ok(Self { q: q.to_string(), from: time(from)?, to: time(to)?, rule: None, ioc: None })
     }
 }
 
@@ -140,6 +143,10 @@ impl Engine {
             Volatility::Immutable,
             Arc::new(like_any),
         ));
+        let (a, text) = (vec![DataType::Utf8View, DataType::Utf8], DataType::Utf8View);
+        ctx.register_udf(create_udf("ioc_match", a.clone(), DataType::Boolean, Volatility::Immutable, Arc::new(ioc_match)));
+        ctx.register_udf(create_udf("ioc_ids", a.clone(), text.clone(), Volatility::Immutable, Arc::new(|a: &[_]| ioc_text(a, ioc::Set::ids))));
+        ctx.register_udf(create_udf("ioc_names", a, text, Volatility::Immutable, Arc::new(|a: &[_]| ioc_text(a, ioc::Set::names))));
         let snap = load(&case, &ctx)?;
         let first_window = std::thread::available_parallelism().map_or(8, |n| n.get()).max(8) * 2;
         Ok(Self { case, ctx, snap: RwLock::new(Arc::new(snap)), first_window })
@@ -160,8 +167,15 @@ impl Engine {
 
     pub fn condition(&self, f: &Filter) -> Result<String> {
         let c = query::compile(&f.q, f.from, f.to, &self.snapshot().columns)?;
-        Ok(match &f.rule {
+        let c = match &f.rule {
             Some(r) => format!("{c} AND ({r})"),
+            None => c,
+        };
+        Ok(match &f.ioc {
+            Some(k) => {
+                ioc::get(k)?;
+                format!("{c} AND ioc_match(\"_raw\", {})", query::literal(k))
+            }
             None => c,
         })
     }
@@ -292,6 +306,15 @@ impl Engine {
             let v = fields.iter().map(|x| query::resolve(x, &snap.columns).map(ident)).collect::<Result<Vec<_>>>()?;
             v.join(", ")
         };
+        // say what was found in each event, except in raw output
+        let cols = match &f.ioc {
+            Some(k) if fields != ["_raw"] => {
+                let name = if snap.columns.iter().any(|c| c == "_ioc") { "_ioc_found" } else { "_ioc" };
+                let found = format!("ioc_names(\"_raw\", {}) AS {}", query::literal(k), ident(name));
+                if fields.is_empty() { format!("{cols}, {found}") } else { format!("{found}, {cols}") }
+            }
+            _ => cols,
+        };
         let dir = if oldest { "ASC" } else { "DESC" };
         let mut sql = format!(
             "SELECT {cols} FROM events WHERE {}{} ORDER BY \"_time\" {dir} NULLS LAST, \"_file\" {dir}, \"_offset\" {dir}",
@@ -369,7 +392,7 @@ impl Engine {
     /// How many matching events carry each extracted field, most common first.
     pub async fn fields(&self, f: &Filter) -> Result<Vec<(String, u64)>> {
         let snap = self.snapshot();
-        if f.rule.is_none() && f.q.trim().is_empty() && f.from.is_none() && f.to.is_none() {
+        if f.rule.is_none() && f.ioc.is_none() && f.q.trim().is_empty() && f.from.is_none() && f.to.is_none() {
             return Ok(snap.field_counts.clone()); // counted at ingest
         }
         if snap.field_counts.is_empty() {
@@ -603,6 +626,27 @@ fn like_any(args: &[ColumnarValue]) -> datafusion::error::Result<ColumnarValue> 
     let list = constant(args, "like_any: the patterns must be a constant")?;
     let list = LikeAny::get(list).map_err(|e| DataFusionError::Plan(e.to_string()))?;
     test_each(&args[0], |v| list.is_match(v))
+}
+
+// ---------------------------------------------------------------- ioc_match(text, 'key')
+
+fn ioc_set(args: &[ColumnarValue]) -> datafusion::error::Result<Arc<ioc::Set>> {
+    ioc::get(constant(args, "the list of indicators must be a constant")?).map_err(|e| DataFusionError::Plan(e.to_string()))
+}
+
+fn ioc_match(args: &[ColumnarValue]) -> datafusion::error::Result<ColumnarValue> {
+    let set = ioc_set(args)?;
+    test_each(&args[0], |v| set.is_match(v))
+}
+
+fn ioc_text(args: &[ColumnarValue], f: impl Fn(&ioc::Set, &str) -> Option<String>) -> datafusion::error::Result<ColumnarValue> {
+    let set = ioc_set(args)?;
+    let col: ArrayRef = args[0].clone().into_array(1)?;
+    let out: StringViewArray = col.as_string_view().iter().map(|v| f(&set, v?)).collect();
+    Ok(match &args[0] {
+        ColumnarValue::Scalar(_) => ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?),
+        ColumnarValue::Array(_) => ColumnarValue::Array(Arc::new(out)),
+    })
 }
 
 fn constant<'a>(args: &'a [ColumnarValue], or: &str) -> datafusion::error::Result<&'a str> {

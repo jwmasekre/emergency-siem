@@ -1,22 +1,26 @@
-Run Sigma detection rules against a case, and write parsing rules in YAML. Cases and indexes from v0.12.0 work as they are.
+Look for a whole list of bad IP addresses, networks and domains at once, with labels, defanged or not. Cases and indexes from v0.12.0 and v0.13.0 work as they are.
 
 ```
-emergency-siem detect mycase sigma_core.zip --level medium
-emergency-siem search mycase --sigma rule.yml        # the events behind a result
-emergency-siem serve  mycase --sigma sigma_core.zip  # Detections tab; in the terminal UI, press d
+emergency-siem ioc    mycase iocs.txt                    # label, event count, first and last seen for each
+emergency-siem search mycase --ioc iocs.txt -o hits.csv  # the events; the _ioc column says what was found
+emergency-siem top    mycase src_ip --ioc iocs.txt       # which machines were involved
+emergency-siem serve  mycase --ioc iocs.txt              # Indicators tab, where you can also paste a list
 ```
 
-- **Sigma rules:** load files, folders or a [SigmaHQ](https://github.com/SigmaHQ/sigma/releases) .zip as downloaded, or add rule files in the web UI
-- **Correlations:** `event_count`, `value_count`, `temporal` and `temporal_ordered`, for things like "10 failed logins on one host in 5 minutes"
-- **Field names:** common Sigma names are matched to what logs call them. Adapt the rest with `rules sigma-map` and `--map`
-- **YAML parsing rules:** `--rules` accepts `.yml` and `.yaml` files with the same settings as TOML
+- **Lists:** one indicator per line, with an optional label after a tab, comma, semicolon, `|` or space
+- **Defanging:** `1.2.3[.]4`, `evil[dot]com`, `hxxps://evil[.]com` and similar are understood
+- **Domains:** `evil.com` also finds `www.evil.com`, but not `notevil.com` or `evil.com.au`
+- **Encoded links:** domains and single IPv4 addresses are found in text like `u=http%3A%2F%2Fevil.com`
+- **Terminal UI:** press `i` for indicators. It used to open the search box; use `/` for that
 
-Of 3,672 published rules compared with pySigma on made-up events, 3,670 gave the same counts; the other two involve non-English capitals, which the comparison database couldn't match. Keyword-only and correlation rules weren't part of that comparison. SigmaHQ's core set took 142 s on 160 GB of generated logs (647 million events).
+On 160 GB of generated logs (647 million events), without a usable index, short lists took 39 to 50 s.
 
 **Read results with care**
-- No hits isn't an all-clear. Most published rules need Windows, Sysmon or cloud logs, and rules your case has no fields or events for aren't run. `--why` lists them.
-- Rules that only look for keywords can match a lot of harmless lines. Results say so when a rule was tried on every event because its log source isn't in the map.
-- Not supported: old `| count()` conditions, regular expressions with lookaround, and Sigma filters. Such rules are reported as unusable.
+- Ports are ignored: `1.2.3.4:443` finds that address on any port.
+- Links to one page, hashes and email addresses are skipped, and each skipped line is reported.
+- An indicator that isn't found only means it isn't in these logs.
+
+**If your index was built by v0.11.0, rebuild it:** run `emergency-siem index mycase`. Until then results are still correct, but at unindexed speed.
 
 **Downloads:** each archive holds a single self-contained executable, with nothing to install. They aren't code-signed, so Windows SmartScreen may warn on first run; check the download against `SHA256SUMS`.
 

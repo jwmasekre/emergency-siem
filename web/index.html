@@ -90,6 +90,7 @@ summary { cursor: pointer; color: var(--muted); }
   <nav role="tablist">
     <button role="tab" data-tab="search">Events</button>
     <button role="tab" data-tab="detect">Detections</button>
+    <button role="tab" data-tab="iocs">Indicators</button>
     <button role="tab" data-tab="sql">SQL</button>
     <button role="tab" data-tab="sources">Sources</button>
   </nav>
@@ -108,6 +109,8 @@ summary { cursor: pointer; color: var(--muted); }
     </form>
     <div id="rulebar" class="panel bar" style="padding:6px 12px;margin-top:8px" hidden><span class="muted">Only events detected by</span>
       <strong id="rulename"></strong><button type="button" id="ruleoff">Show all events</button></div>
+    <div id="iocbar" class="panel bar" style="padding:6px 12px;margin-top:8px" hidden><span class="muted">Only events with</span>
+      <strong id="iocname" style="overflow-wrap:anywhere"></strong><button type="button" id="iocoff">Show all events</button></div>
     <div id="status" class="muted" role="status"></div>
     <pre id="help" class="panel mono" hidden></pre>
     <div id="chart" class="panel">
@@ -151,6 +154,22 @@ summary { cursor: pointer; color: var(--muted); }
     <div id="dethits"></div>
     <details id="detskip" hidden><summary></summary><div class="panel scroll" style="max-height:360px;margin-top:8px"></div></details>
   </section>
+  <section id="iocs" hidden>
+    <p class="muted">Looks for a list of IP addresses, networks and domains: one per line, with an optional label after a tab, comma or space.
+      Defanged ones (<code>192.0.2[.]4</code>, <code>hxxp://bad[.]example</code>) are fine. A domain also finds its subdomains.</p>
+    <textarea id="ioctext" spellcheck="false" aria-label="Indicators, one per line" placeholder="192.0.2[.]4&#9;c2&#10;bad[.]example&#9;loader"></textarea>
+    <div class="bar" style="margin-top:8px">
+      <button id="iocadd">Add these</button><button id="iocpick">Add files…</button><input type="file" id="iocfiles" multiple hidden>
+      <button id="ioclear">Remove all</button>
+    </div>
+    <div class="bar" style="margin-top:8px">
+      <button class="primary" id="iocrun">Look for indicators</button>
+      <label><input type="checkbox" id="iocscope"> Only within the current search</label>
+    </div>
+    <div id="iocstatus" class="muted" role="status" style="margin:8px 0;white-space:pre-wrap"></div>
+    <div class="panel scroll" id="iochits" hidden></div>
+    <details id="iocunseen" style="margin-top:8px" hidden><summary></summary><div class="panel scroll" style="max-height:360px;margin-top:8px"></div></details>
+  </section>
   <section id="sql" hidden>
     <p class="muted">Read-only SQL over the <code>events</code> table. Names are case-sensitive; put odd ones in "double quotes".
       <code>cidr_match(src, '10.0.0.0/8')</code> tests IP ranges. Ctrl+Enter runs.</p>
@@ -174,7 +193,8 @@ const el = (tag, cls, ...kids) => { const e = document.createElement(tag); if (c
 const fmt = n => Number(n).toLocaleString("en-US");
 const compact = n => n < 10000 ? fmt(n) : Intl.NumberFormat("en-US", { notation: "compact" }).format(n);
 const time = us => new Date(us / 1000).toISOString().replace("T", " ").slice(0, 19);
-let state = { q: "", from: "", to: "", oldest: false, rule: "" }, abort, shown = 0, lastSql = "", info;
+const EMPTY = { q: "", from: "", to: "", oldest: false, rule: "", ioc: "" };
+let state = { ...EMPTY }, abort, shown = 0, lastSql = "", info;
 const PAGE = 100;
 
 async function api(path, body, signal) {
@@ -194,15 +214,17 @@ function go(push = true) {
   run();
 }
 const ruleNames = {};
-const asked = () => ({ ...state, rule: state.rule === "" ? null : +state.rule });
+const asked = () => ({ ...state, rule: state.rule === "" ? null : +state.rule, ioc: state.ioc || null });
 async function run() {
   abort?.abort(); // dropping the request cancels the query on the server too
   $("rulebar").hidden = state.rule === ""; $("rulename").textContent = ruleNames[state.rule] ?? `rule ${+state.rule + 1}`;
+  $("iocbar").hidden = !state.ioc; $("iocname").textContent = "";
   const { signal } = abort = new AbortController(), body = asked(), t0 = performance.now();
   $("status").className = "muted"; $("status").textContent = "Searching…";
   const fail = e => { if (e.name !== "AbortError") { $("status").className = "error"; $("status").textContent = e.message; } };
   try {
     const r = await api("search", { ...body, limit: PAGE }, signal);
+    $("iocname").textContent = r.ioc ?? "";
     lastSql = r.sql; shown = 0; $("events").tBodies[0].replaceChildren(); append(r.rows);
     const secs = ((performance.now() - t0) / 1000).toFixed(1);
     $("status").textContent = `First results in ${secs}s, counting…`;
@@ -232,7 +254,7 @@ function append(rows) {
 }
 function detail(r) {
   const dl = el("dl");
-  for (const [k, v] of Object.entries(r)) if (k !== "_raw") dl.append(el("dt", "muted", k), k === "_extra" ? el("span") : plusMinus(k, String(v)), el("dd", "", String(v)));
+  for (const [k, v] of Object.entries(r)) if (k !== "_raw") dl.append(el("dt", "muted", k), ["_extra", "_ioc", "_ioc_found"].includes(k) ? el("span") : plusMinus(k, String(v)), el("dd", "", String(v)));
   const td = el("td", "", el("pre", "", r._raw), dl); td.colSpan = 5;
   return el("tr", "detail", td);
 }
@@ -332,12 +354,12 @@ async function runRules() {
   s.className = "muted"; s.textContent = "Running…"; $("dethits").replaceChildren(); $("detskip").hidden = true;
   read();
   try {
-    const r = await api("detect", { ...(scoped ? { q: state.q, from: state.from, to: state.to } : {}), level: $("detlevel").value || null }, detAbort.signal);
+    const r = await api("detect", { ...(scoped ? { ...asked(), rule: null } : {}), level: $("detlevel").value || null }, detAbort.signal);
     s.textContent = `${fmt(r.hits.length)} of ${fmt(r.ran)} rules found something, in ${((performance.now() - t0) / 1000).toFixed(1)}s.`;
     $("dethits").replaceChildren(...r.hits.map(h => {
       ruleNames[h.rule] = h.title;
       const bad = h.level === "high" || h.level === "critical", show = el("button", "", "Show events");
-      show.onclick = () => { state = { ...(scoped ? state : { q: "", from: "", to: "", oldest: false }), rule: String(h.rule) }; tab("search"); go(); };
+      show.onclick = () => { state = { ...(scoped ? state : EMPTY), rule: String(h.rule) }; tab("search"); go(); };
       const more = el("details", "", el("summary", "", "About this rule"), el("pre", "", h.description), ...h.false_positives.map(f => el("div", "", "False positives: " + f)),
         el("div", "muted mono", [h.file, h.id, ...h.tags].filter(x => x).join("  ")));
       return el("div", "panel hit", el("span", "lv" + (bad ? " sev" : ""), (bad ? "▲ " : "") + (h.level ?? "no level")), el("strong", "", h.title), show,
@@ -365,6 +387,51 @@ $("detfiles").onchange = async () => {
 };
 $("ruleoff").onclick = () => { read(); state.rule = ""; go(); };
 
+// ---- indicators
+async function addIocs(files, replace = false) {
+  const s = $("iocstatus");
+  try {
+    const r = await api("iocs", { files, replace });
+    s.className = r.added || replace ? "muted" : "error";
+    const bad = r.problems.map(([at, why]) => `Skipped ${at}: ${why}`);
+    s.textContent = [replace ? "Removed all indicators." : `Added ${fmt(r.added)} new indicators; ${fmt(r.iocs)} loaded.`, ...bad.slice(0, 10), ...(bad.length > 10 ? [`… and ${fmt(bad.length - 10)} more lines skipped`] : [])].join("\n");
+    $("iochits").hidden = $("iocunseen").hidden = true;
+    loadInfo();
+    return true;
+  } catch (e) { s.className = "error"; s.textContent = e.message; }
+}
+let iocAbort;
+async function runIocs() {
+  iocAbort?.abort(); iocAbort = new AbortController();
+  const s = $("iocstatus"), t0 = performance.now(), scoped = $("iocscope").checked;
+  if ($("ioctext").value.trim()) { if (!await addIocs([{ name: "pasted", text: $("ioctext").value }])) return; $("ioctext").value = ""; }
+  const added = s.textContent.includes("Skipped") ? s.textContent + "\n" : "";
+  s.className = "muted"; s.textContent = added + "Looking…"; $("iochits").hidden = $("iocunseen").hidden = true;
+  read();
+  try {
+    const r = await api("ioc", scoped ? { ...asked(), ioc: null } : {}, iocAbort.signal);
+    const total = r.hits.length + r.unseen.length, open = key => { state = { ...(scoped ? state : EMPTY), ioc: key }; tab("search"); go(); };
+    s.textContent = added + `${fmt(r.hits.length)} of ${fmt(total)} indicators found, in ${fmt(r.events)} events (${((performance.now() - t0) / 1000).toFixed(1)}s). `;
+    if (r.hits.length > 1) { const b = el("button", "", "Show all these events"); b.onclick = () => open(r.key); s.append(b); }
+    const t = table(["Indicator", "Label", "Events", "First seen (UTC)", "Last seen (UTC)", ""], r.hits.map(h => [h.name, h.label, fmt(h.count), h.first ?? "undated", h.last ?? "undated", ""]));
+    r.hits.forEach((h, i) => { const b = el("button", "", "Show events"); b.setAttribute("aria-label", "Show events with " + h.name); b.onclick = () => open(h.key); t.tBodies[0].rows[i].lastChild.append(b); });
+    $("iochits").replaceChildren(t); $("iochits").hidden = !r.hits.length;
+    $("iocunseen").hidden = !r.unseen.length; $("iocunseen").firstChild.textContent = `${fmt(r.unseen.length)} not found`;
+    $("iocunseen").lastChild.replaceChildren(table(["Indicator", "Label", "List"], r.unseen.map(h => [h.name, h.label, h.file])));
+  } catch (e) { if (e.name !== "AbortError") { s.className = "error"; s.textContent = added + e.message; } }
+}
+$("iocrun").onclick = runIocs;
+$("iocadd").onclick = async () => { if ($("ioctext").value.trim() && await addIocs([{ name: "pasted", text: $("ioctext").value }])) $("ioctext").value = ""; };
+$("ioclear").onclick = () => addIocs([], true);
+$("iocpick").onclick = () => $("iocfiles").click();
+// Windows tools like to write UTF-16
+const decode = b => { const u = new Uint8Array(b); return new TextDecoder(u[0] === 0xff && u[1] === 0xfe ? "utf-16le" : u[0] === 0xfe && u[1] === 0xff ? "utf-16be" : "utf-8").decode(b); };
+$("iocfiles").onchange = async () => {
+  await addIocs(await Promise.all([...$("iocfiles").files].map(async f => ({ name: f.name, text: decode(await f.arrayBuffer()) }))));
+  $("iocfiles").value = "";
+};
+$("iocoff").onclick = () => { read(); state.ioc = ""; go(); };
+
 // ---- sql and export
 let sqlAbort;
 async function runSql() {
@@ -382,7 +449,7 @@ $("sqltext").onkeydown = e => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey
 $("sqlcsv").onclick = () => download({ sql: $("sqltext").value, format: "csv" });
 $("fromsearch").onclick = () => { $("sqltext").value = lastSql.replace(/ (FROM|WHERE|ORDER BY|LIMIT) /g, "\n$1 "); };
 document.querySelectorAll("[data-export]").forEach(b => b.onclick = () => {
-  download(Object.fromEntries(Object.entries({ q: state.q, from: state.from, to: state.to, rule: state.rule, format: b.dataset.export }).filter(([, v]) => v)));
+  download(Object.fromEntries(Object.entries({ q: state.q, from: state.from, to: state.to, rule: state.rule, ioc: state.ioc, format: b.dataset.export }).filter(([, v]) => v)));
 });
 
 // ---- chrome
@@ -395,6 +462,7 @@ async function loadInfo() {
   info = await api("info");
   $("case").textContent = info.case; $("case").title = info.case;
   $("detrun").textContent = `Run ${fmt(info.rules)} rule${info.rules === 1 ? "" : "s"}`; $("detrun").disabled = !info.rules;
+  $("iocrun").textContent = info.iocs ? `Look for ${fmt(info.iocs)} indicator${info.iocs === 1 ? "" : "s"}` : "Look for indicators"; $("ioclear").disabled = !info.iocs;
   $("stats").textContent = `${fmt(info.events)} events`; $("help").textContent = info.help;
   $("srcinfo").textContent = `${fmt(info.sources.length)} files, ${info.min_time ?? "?"} to ${info.max_time ?? "?"} UTC. ${fmt(info.undated)} events have no timestamp. Parsed as: ` +
     Object.entries(info.parsers).map(([k, v]) => `${k} (${fmt(v)})`).join(", ");
@@ -402,7 +470,7 @@ async function loadInfo() {
     info.sources.map(s => [s.path, s.events, s.size, s.sha256, s.ingested, s.timezone, s.error])));
 }
 $("form").onsubmit = e => { e.preventDefault(); read(); go(); };
-$("clear").onclick = () => { state = { q: "", from: "", to: "", oldest: false, rule: "" }; go(); };
+$("clear").onclick = () => { state = { ...EMPTY }; go(); };
 $("order").onclick = () => { read(); state.oldest = !state.oldest; go(); };
 $("helpbtn").onclick = () => { $("help").hidden = !$("help").hidden; $("helpbtn").setAttribute("aria-expanded", !$("help").hidden); };
 $("more").onclick = async () => {
@@ -413,7 +481,7 @@ $("more").onclick = async () => {
 };
 function fromHash() {
   const p = new URLSearchParams(location.hash.slice(1));
-  state = { q: p.get("q") || "", from: p.get("from") || "", to: p.get("to") || "", oldest: p.get("oldest") === "true", rule: /^\d+$/.test(p.get("rule")) ? p.get("rule") : "" };
+  state = { q: p.get("q") || "", from: p.get("from") || "", to: p.get("to") || "", oldest: p.get("oldest") === "true", rule: /^\d+$/.test(p.get("rule")) ? p.get("rule") : "", ioc: p.get("ioc") || "" };
 }
 onpopstate = () => { fromHash(); go(false); };
 tab("search"); fromHash();

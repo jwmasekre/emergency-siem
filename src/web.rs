@@ -7,6 +7,7 @@
 
 use crate::engine::{Engine, Filter};
 use crate::export::{Encoder, Format};
+use crate::ioc::{self, List};
 use crate::sigma::{Level, Rules};
 use crate::{detect, query, timeparse};
 use anyhow::{Context, Result};
@@ -30,12 +31,16 @@ pub struct App {
     engine: Engine,
     /// Only ever added to, so a rule's position identifies it.
     rules: RwLock<Arc<Rules>>,
+    /// Indicators, and their key once there are any.
+    iocs: RwLock<(Arc<List>, Option<String>)>,
     token: String,
     port: u16,
 }
 type S = State<Arc<App>>;
 
-pub async fn serve(engine: Engine, rules: Rules, port: u16) -> Result<()> {
+pub async fn serve(engine: Engine, rules: Rules, iocs: List, port: u16) -> Result<()> {
+    let iocs = Arc::new(iocs);
+    let key = if iocs.iocs.is_empty() { None } else { Some(ioc::register(iocs.clone())?) };
     let listener = tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
         .await
         .with_context(|| format!("cannot listen on port {port}; try another with --port"))?;
@@ -45,7 +50,7 @@ pub async fn serve(engine: Engine, rules: Rules, port: u16) -> Result<()> {
     let token: String = t.iter().map(|b| format!("{b:02x}")).collect();
     println!("open  http://127.0.0.1:{port}/?token={token}");
     println!("(only reachable from this machine; Ctrl+C stops it)");
-    let app = router(Arc::new(App { engine, rules: RwLock::new(Arc::new(rules)), token, port }));
+    let app = router(Arc::new(App { engine, rules: RwLock::new(Arc::new(rules)), iocs: RwLock::new((iocs, key)), token, port }));
     // no graceful drain: Ctrl+C should end long queries too
     tokio::select! {
         r = async { axum::serve(listener, app).await } => r?,
@@ -65,6 +70,8 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/sql", post(sql))
         .route("/api/export", get(export))
         .route("/api/detect", post(detect_all))
+        .route("/api/ioc", post(ioc_run))
+        .route("/api/iocs", post(add_iocs).layer(DefaultBodyLimit::max(64 << 20)))
         .route("/api/rules", post(add_rules).layer(DefaultBodyLimit::max(64 << 20)))
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app)
@@ -135,12 +142,15 @@ struct Req {
     oldest: bool,
     /// Only events this detection rule matches.
     rule: Option<usize>,
+    /// Only events with these indicators, by key.
+    ioc: Option<String>,
     level: Option<Level>,
 }
 
 impl App {
-    fn filter(&self, q: &str, from: Option<&str>, to: Option<&str>, rule: Option<usize>) -> Result<Filter> {
+    fn filter(&self, q: &str, from: Option<&str>, to: Option<&str>, rule: Option<usize>, ioc: Option<&str>) -> Result<Filter> {
         let mut f = Filter::new(q, from, to)?;
+        f.ioc = ioc.filter(|k| !k.is_empty()).map(String::from);
         if let Some(i) = rule {
             let rules = self.rules.read().unwrap().clone();
             f.rule = Some(detect::events_of(&rules, i, &self.engine.snapshot().columns)?);
@@ -151,7 +161,7 @@ impl App {
 
 impl Req {
     fn filter(&self, a: &App) -> Result<Filter> {
-        a.filter(&self.q, self.from.as_deref(), self.to.as_deref(), self.rule)
+        a.filter(&self.q, self.from.as_deref(), self.to.as_deref(), self.rule, self.ioc.as_deref())
     }
     fn limit(&self, default: usize) -> usize {
         self.limit.unwrap_or(default).clamp(1, MAX_ROWS)
@@ -181,6 +191,7 @@ async fn info(State(a): S) -> Api {
         "min_time": s.min_time.map(timeparse::display), "max_time": s.max_time.map(timeparse::display),
         "columns": s.columns, "parsers": s.parsers, "sources": sources, "help": query::HELP,
         "rules": a.rules.read().unwrap().rules.len(),
+        "iocs": a.iocs.read().unwrap().0.iocs.len(),
     })))
 }
 
@@ -188,7 +199,8 @@ async fn search(State(a): S, Json(r): Json<Req>) -> Api {
     a.engine.refresh()?;
     let f = r.filter(&a)?;
     let rows = a.engine.search(&f, &r.fields, r.limit(100), r.offset, r.oldest).await?;
-    Ok(Json(json!({ "rows": rows, "sql": a.engine.search_sql(&f, &r.fields, Some(100), 0, r.oldest)? })))
+    let title = f.ioc.as_deref().map(|k| ioc::get(k).map(|s| s.title())).transpose()?;
+    Ok(Json(json!({ "rows": rows, "ioc": title, "sql": a.engine.search_sql(&f, &r.fields, Some(100), 0, r.oldest)? })))
 }
 
 async fn histogram(State(a): S, Json(r): Json<Req>) -> Api {
@@ -208,6 +220,32 @@ async fn detect_all(State(a): S, Json(r): Json<Req>) -> Api {
     let rules = a.rules.read().unwrap().clone();
     let report = detect::run(&a.engine, &rules, &r.filter(&a)?, r.level, |_, _| {}).await?;
     Ok(Json(serde_json::to_value(report)?))
+}
+
+async fn ioc_run(State(a): S, Json(r): Json<Req>) -> Api {
+    let key = a.iocs.read().unwrap().1.clone().context("add some indicators first")?;
+    Ok(Json(serde_json::to_value(ioc::run(&a.engine, &key, &r.filter(&a)?).await?)?))
+}
+
+#[derive(Deserialize)]
+struct IocFiles {
+    /// Forget the ones loaded so far.
+    #[serde(default)]
+    replace: bool,
+    files: Vec<RuleFile>,
+}
+
+/// Indicators pasted or picked in the browser. They're kept until the server stops.
+async fn add_iocs(State(a): S, Json(r): Json<IocFiles>) -> Api {
+    let mut guard = a.iocs.write().unwrap();
+    let mut list = if r.replace { List::default() } else { List::clone(&guard.0) };
+    list.problems.clear();
+    let added: usize = r.files.iter().map(|f| list.add_text(&f.name, &f.text)).sum();
+    let list = Arc::new(list);
+    let key = if list.iocs.is_empty() { None } else { Some(ioc::register(list.clone())?) };
+    let out = json!({ "added": added, "iocs": list.iocs.len(), "problems": &list.problems });
+    *guard = (list, key);
+    Ok(Json(out))
 }
 
 #[derive(Deserialize)]
@@ -248,6 +286,7 @@ struct ExportReq {
     to: Option<String>,
     sql: Option<String>,
     rule: Option<usize>,
+    ioc: Option<String>,
     format: Format,
 }
 
@@ -257,7 +296,7 @@ async fn export(State(a): S, Query(r): Query<ExportReq>) -> Result<Response, Api
     let sql = match r.sql {
         Some(s) => s,
         None => {
-            let f = a.filter(&r.q, r.from.as_deref(), r.to.as_deref(), r.rule)?;
+            let f = a.filter(&r.q, r.from.as_deref(), r.to.as_deref(), r.rule, r.ioc.as_deref())?;
             let fields = match r.format {
                 Format::Raw => vec!["_raw".to_string()],
                 Format::Csv => {
