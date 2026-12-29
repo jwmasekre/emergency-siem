@@ -3,11 +3,13 @@
 //!
 //! It only ever rules blocks *out*; the real filter still runs on whatever is left. So the
 //! one property that matters is that a block which could match is never dropped. Hence:
-//!   * terms come from the raw line and from every extracted value, since rules and
+//!   * addresses are stored as numbers, found by the same code that `has` matches with;
+//!   * other terms come from the raw line and from every extracted value, since rules and
 //!     unescaping can produce values that aren't delimited terms of the raw line;
 //!   * terms too long to store whole are stored as overlapping pieces, and lookups allow for it;
 //!   * a missing, damaged or mismatched index file means "scan the whole segment".
 
+use crate::addr::{self, Addr, Target};
 use crate::case::{Case, Segment, WriteLock};
 use ahash::AHashMap;
 use anyhow::{Context, Result, bail, ensure};
@@ -17,7 +19,7 @@ use datafusion::parquet::arrow::ProjectionMask;
 use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -31,7 +33,7 @@ const STEP: usize = 96;
 const MAX_STRETCH: usize = MAX_TERM - STEP + 1;
 const GROUP: usize = 512;
 /// Change this whenever the format or what counts as a term changes: old files are then ignored.
-const MAGIC: &[u8; 8] = b"ESINDEX1";
+const MAGIC: &[u8; 8] = b"ESINDEX2";
 const FOOTER: usize = 8 + 4 + 4 + 8;
 
 // ---------------------------------------------------------------- terms
@@ -88,7 +90,34 @@ fn dotted(run: &[u8]) -> Option<&[u8]> {
     (t.iter().filter(|c| **c == b'.').count() >= 3).then_some(t)
 }
 
-/// Every indexable term in folded text.
+// Words start with a letter or digit. Everything else in the dictionary starts with one of these,
+// so each kind is a contiguous section, and a network is a contiguous range within it.
+const V4: u8 = 1;
+const V6: u8 = 2;
+const MAC: u8 = 3;
+/// Dotted digits that aren't an IPv4 address standing on its own: OIDs, long versions, typos.
+const DOTTED: u8 = 4;
+
+fn key(a: Addr) -> Vec<u8> {
+    let mut k = Vec::with_capacity(17);
+    match a {
+        Addr::V4(x) => {
+            k.push(V4);
+            k.extend_from_slice(&x.to_be_bytes());
+        }
+        Addr::V6(x) => {
+            k.push(V6);
+            k.extend_from_slice(&x.to_be_bytes());
+        }
+        Addr::Mac(x) => {
+            k.push(MAC);
+            k.extend_from_slice(&x.to_be_bytes()[2..]);
+        }
+    }
+    k
+}
+
+/// Every indexable term in folded text, except addresses.
 fn terms(b: &[u8], mut emit: impl FnMut(&[u8])) {
     let mut has_dot = false;
     for (s, e) in runs(b, word_byte) {
@@ -98,12 +127,26 @@ fn terms(b: &[u8], mut emit: impl FnMut(&[u8])) {
         has_dot |= b.get(e) == Some(&b'.');
     }
     if has_dot {
-        runs(b, dotted_byte).filter_map(|(s, e)| dotted(&b[s..e])).for_each(emit);
+        for (s, e) in runs(b, dotted_byte) {
+            let Some(t) = dotted(&b[s..e]) else { continue };
+            // `addr::find` takes this one
+            let alone = (s == 0 || !word_byte(b[s - 1])) && b.get(e).is_none_or(|c| !word_byte(*c));
+            if !(alone && std::str::from_utf8(t).is_ok_and(|t| t.parse::<Ipv4Addr>().is_ok())) {
+                emit(&[&[DOTTED], t].concat());
+            }
+        }
     }
 }
 
 /// What is stored for a term: itself, or overlapping pieces covering it.
 fn pieces(t: &[u8], mut f: impl FnMut(&[u8])) {
+    match t {
+        [DOTTED, t @ ..] => text_pieces(t, |p| f(&[&[DOTTED], p].concat())),
+        t => text_pieces(t, f),
+    }
+}
+
+fn text_pieces(t: &[u8], mut f: impl FnMut(&[u8])) {
     let mut at = 0;
     while t.len() - at > MAX_TERM {
         f(&t[at..at + MAX_TERM]);
@@ -128,10 +171,14 @@ pub enum Need {
     /// The index can't help.
     Anything,
     Term(How, Vec<u8>),
-    /// An IPv4 address in this network.
-    Net(u32, u8),
+    /// The same for dotted digits, which may turn out to be (part of) an address.
+    Dotted(How, Vec<u8>),
+    /// An address in this range.
+    Addr(Target),
     /// `_time` within these bounds, inclusive.
     Time(i64, i64),
+    /// No `_time`.
+    Undated,
     All(Vec<Need>),
     Any(Vec<Need>),
 }
@@ -161,10 +208,10 @@ impl Need {
 
     fn cost(&self) -> u8 {
         match self {
-            Need::Anything | Need::Time(..) => 0,
+            Need::Anything | Need::Time(..) | Need::Undated => 0,
             Need::Term(How::Exact, _) => 1,
             Need::Term(How::Prefix, _) => 2,
-            Need::Net(..) => 3,
+            Need::Addr(_) | Need::Dotted(..) => 2,
             Need::Term(..) => 4,
             Need::All(v) => v.iter().map(Need::cost).min().unwrap_or(0),
             Need::Any(v) => v.iter().map(Need::cost).max().unwrap_or(0),
@@ -191,16 +238,30 @@ impl Need {
                 How::Contains => (how, &t[..t.len().min(MAX_STRETCH)]),
                 How::Exact => (how, t),
             };
-            Need::Term(how, t.to_vec())
+            (how, t.to_vec())
         };
-        let words = runs(&b, word_byte).filter(|(s, e)| e - s >= MIN_TERM).map(|r| need(r, &b[r.0..r.1]));
-        let ips = runs(&b, dotted_byte).filter_map(|r| Some(need(r, dotted(&b[r.0..r.1])?)));
+        let term = |(how, t)| Need::Term(how, t);
+        let words = runs(&b, word_byte).filter(|(s, e)| e - s >= MIN_TERM).map(|r| term(need(r, &b[r.0..r.1])));
+        let ips = runs(&b, dotted_byte).filter_map(|r| {
+            let (how, t) = need(r, dotted(&b[r.0..r.1])?);
+            Some(Need::Dotted(how, t))
+        });
         Need::all(words.chain(ips).collect::<Vec<_>>())
+    }
+
+    /// What `has` needs of a value.
+    pub fn has(phrase: &str) -> Need {
+        match Target::parse(phrase) {
+            Some(t) if t.is_mac() => Need::any([Need::Addr(t), Need::Term(How::Exact, bare_mac(t).into_bytes())]),
+            Some(t) => Need::Addr(t),
+            None => Need::text(phrase, true, true),
+        }
     }
 
     pub fn segment_time(&self, s: &Segment) -> bool {
         match self {
             Need::Time(a, b) => s.min_time.is_some_and(|m| m <= *b) && s.max_time.is_some_and(|m| m >= *a),
+            Need::Undated => s.undated > 0,
             Need::All(v) => v.iter().all(|n| n.segment_time(s)),
             Need::Any(v) => v.iter().any(|n| n.segment_time(s)),
             _ => true,
@@ -209,7 +270,7 @@ impl Need {
 
     pub fn uses_terms(&self) -> bool {
         match self {
-            Need::Term(..) | Need::Net(..) => true,
+            Need::Term(..) | Need::Dotted(..) | Need::Addr(_) => true,
             Need::All(v) | Need::Any(v) => v.iter().any(Need::uses_terms),
             _ => false,
         }
@@ -217,6 +278,73 @@ impl Need {
 }
 
 // ---------------------------------------------------------------- whole-term matching (`has`)
+
+/// 001122aabbcc
+fn bare_mac(t: Target) -> String {
+    match t.lo {
+        Addr::Mac(m) => format!("{m:012x}"),
+        _ => String::new(),
+    }
+}
+
+/// A pattern found in every way of writing any address in `t`.
+fn hint(t: Target) -> Option<String> {
+    match (t.lo, t.hi) {
+        // the numbers all of them share; or in IPv6 form, which starts ::ffff:
+        (Addr::V4(lo), Addr::V4(hi)) => {
+            let same = (lo ^ hi).leading_zeros() as usize / 8;
+            let parts: Vec<String> = lo.to_be_bytes()[..same].iter().map(u8::to_string).collect();
+            let dot = if same < 4 { r"\." } else { "" };
+            (same > 0).then(|| format!("{}{dot}|(?i:ffff)", parts.join(r"\.")))
+        }
+        // the first two groups, unless zeros there might be written as ::
+        (Addr::V6(lo), Addr::V6(hi)) if (lo ^ hi).leading_zeros() >= 32 => {
+            let (a, b) = ((lo >> 112) as u16, (lo >> 96) as u16);
+            (a != 0 && b != 0).then(|| format!("(?i){a:x}:0*{b:x}"))
+        }
+        (Addr::Mac(m), _) => {
+            let b = m.to_be_bytes();
+            let pairs: Vec<String> = b[2..].iter().map(|b| format!("{b:02x}")).collect();
+            Some(format!("(?i){}", pairs.join("[:.-]?")))
+        }
+        _ => None,
+    }
+}
+
+/// What `has` looks for: an address or network however it's written, or else a phrase.
+pub enum Matcher {
+    Phrase(Phrase),
+    Address {
+        target: Target,
+        /// Quick check that every spelling passes, since most lines hold no match.
+        hint: Option<regex::Regex>,
+        /// For a MAC, the same without separators.
+        bare: Option<Phrase>,
+    },
+}
+
+impl Matcher {
+    pub fn new(s: &str) -> Result<Self> {
+        let Some(target) = Target::parse(s) else { return Ok(Self::Phrase(Phrase::new(s)?)) };
+        let hint = hint(target).map(|h| regex::Regex::new(&h)).transpose()?;
+        let bare = if target.is_mac() { Some(Phrase::new(&bare_mac(target))?) } else { None };
+        Ok(Self::Address { target, hint, bare })
+    }
+
+    pub fn is_match(&self, text: &str) -> bool {
+        match self {
+            Self::Phrase(p) => p.is_match(text),
+            Self::Address { target, hint, bare } => {
+                if hint.as_ref().is_some_and(|h| !h.is_match(text)) {
+                    return false;
+                }
+                let mut found = false;
+                addr::find(text, |a| found |= target.holds(a));
+                found || bare.as_ref().is_some_and(|p| p.is_match(text))
+            }
+        }
+    }
+}
 
 /// Finds a phrase as whole terms: not inside a longer word, nor an address inside a longer one.
 pub struct Phrase {
@@ -425,12 +553,11 @@ fn build(segment: &Path) -> Result<u64> {
                 };
                 fold(v, &mut buf);
                 terms(&buf, &mut add);
-                // ::ffff:102:304 is matched by IPv4 networks, so index it in that form too
-                if memchr::memmem::find(&buf, b"ffff:").is_some() {
-                    if let Ok(IpAddr::V6(ip)) = v.trim().trim_start_matches('[').split(']').next().unwrap_or("").parse() {
-                        if let Some(v4) = ip.to_ipv4_mapped() {
-                            add(v4.to_string().as_bytes());
-                        }
+                addr::find(v, |a| add(&key(a)));
+                // cidr_match has its own idea of where a field's address is
+                if v.contains(['.', ':']) {
+                    if let Some(ip) = crate::engine::leading_ip(v) {
+                        add(&key(ip.into()));
                     }
                 }
             }
@@ -487,8 +614,8 @@ pub struct Index {
     end: u64,
     pub row_groups: Vec<usize>,
     pub blocks: usize,
-    /// All groups, loaded once something needs to scan the whole dictionary.
-    everything: OnceLock<Vec<u8>>,
+    /// The words section, loaded once something needs to scan all of it.
+    words: OnceLock<Vec<u8>>,
 }
 
 struct Group {
@@ -531,7 +658,7 @@ impl Index {
                 Ok(Group { at, crc, first: c.take(n)?.into() })
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok(Some(Self { file: Mutex::new(file), groups, end, row_groups, blocks, everything: OnceLock::new() }))
+        Ok(Some(Self { file: Mutex::new(file), groups, end, row_groups, blocks, words: OnceLock::new() }))
     }
 
     fn read(&self, from: u64, to: u64) -> Result<Vec<u8>> {
@@ -563,11 +690,11 @@ impl Index {
         }
         let base = self.groups[from].at;
         let own;
-        let data: &[u8] = if to - from == self.groups.len() {
-            if self.everything.get().is_none() {
-                let _ = self.everything.set(self.read(base, self.end)?);
+        let data: &[u8] = if (from, to) == self.span(b"0", None) {
+            if self.words.get().is_none() {
+                let _ = self.words.set(self.read(base, self.end)?);
             }
-            self.everything.get().unwrap()
+            self.words.get().unwrap()
         } else {
             own = self.read(base, self.group_end(to - 1))?;
             &own
@@ -603,10 +730,41 @@ impl Index {
         (from, to.max(from))
     }
 
+    /// Dictionary entries from `lo` to `hi`, inclusive, that `f` accepts.
+    fn range(&self, lo: &[u8], hi: &[u8], f: impl Fn(&[u8]) -> bool) -> Result<Blocks> {
+        let (a, b) = self.span(lo, Some(&[hi, &[0]].concat()));
+        self.collect(a, b, |x| lo <= x && x <= hi && f(x))
+    }
+
+    fn dotted(&self, how: How, t: &[u8]) -> Result<Blocks> {
+        // not (cleanly) an address
+        let k = [&[DOTTED], t].concat();
+        let mut out = match how {
+            How::Exact => self.range(&k, &k, |_| true)?,
+            How::Prefix => self.range(&k, &[&k[..], &[0xff]].concat(), |_| true)?,
+            How::Suffix => self.range(&[DOTTED], &[DOTTED + 1], |x| x[0] == DOTTED && x.ends_with(t))?,
+            How::Contains => {
+                let finder = memchr::memmem::Finder::new(t);
+                self.range(&[DOTTED], &[DOTTED + 1], |x| x[0] == DOTTED && finder.find(x).is_some())?
+            }
+        };
+        // an address: the middle two numbers are certain, the outer ones may be cut short
+        let parts: Vec<&str> = std::str::from_utf8(t)?.split('.').collect();
+        let [a, b, c, d] = parts[..] else { return Ok(out) };
+        let number = |s: &str| s.parse::<u8>().ok().filter(|n| n.to_string() == s);
+        let (Some(b), Some(c)) = (number(b), number(c)) else { return Ok(out) };
+        let first = |n: u8| if matches!(how, How::Exact | How::Prefix) { n.to_string() == a } else { n.to_string().ends_with(a) };
+        let last = |n: u8| if matches!(how, How::Exact | How::Suffix) { n.to_string() == d } else { n.to_string().starts_with(d) };
+        for a in (0..=255).filter(|n| first(*n)) {
+            out.union(&self.range(&[V4, a, b, c, 0], &[V4, a, b, c, 255], |x| last(x[4]))?);
+        }
+        Ok(out)
+    }
+
     /// Blocks that might satisfy `need`: possibly too many, never too few.
     pub fn find(&self, need: &Need) -> Result<Blocks> {
         Ok(match need {
-            Need::Anything | Need::Time(..) => Blocks::full(self.blocks),
+            Need::Anything | Need::Time(..) | Need::Undated => Blocks::full(self.blocks),
             Need::Term(How::Exact, t) => {
                 let after = [t.as_slice(), &[0]].concat();
                 let (a, b) = self.span(t, Some(&after));
@@ -618,22 +776,17 @@ impl Index {
                 let (a, b) = self.span(t, Some(&after));
                 self.collect(a, b, |x| x.starts_with(t))?
             }
-            Need::Term(How::Suffix, t) => self.collect(0, self.groups.len(), |x| x.ends_with(t))?,
+            Need::Term(How::Suffix, t) => {
+                let (a, b) = self.span(b"0", None);
+                self.collect(a, b, |x| x.ends_with(t))?
+            }
             Need::Term(How::Contains, t) => {
                 let finder = memchr::memmem::Finder::new(t);
-                self.collect(0, self.groups.len(), |x| x.len() >= t.len() && finder.find(x).is_some())?
+                let (a, b) = self.span(b"0", None);
+                self.collect(a, b, |x| x.len() >= t.len() && finder.find(x).is_some())?
             }
-            Need::Net(net, len) => {
-                let mask = u32::MAX.checked_shl(32 - *len as u32).unwrap_or(0);
-                let (a, b) = self.span(b"0", Some(b":"));
-                self.collect(a, b, |x| {
-                    x.contains(&b'.')
-                        && std::str::from_utf8(x)
-                            .ok()
-                            .and_then(|x| x.parse::<Ipv4Addr>().ok())
-                            .is_some_and(|ip| u32::from(ip) & mask == net & mask)
-                })?
-            }
+            Need::Dotted(how, t) => self.dotted(*how, t)?,
+            Need::Addr(t) => self.range(&key(t.lo), &key(t.hi), |_| true)?,
             Need::All(v) => {
                 let mut out = Blocks::full(self.blocks);
                 for n in v {
@@ -662,6 +815,8 @@ impl Index {
 #[derive(Default, Debug)]
 pub struct Status {
     pub indexed: usize,
+    /// Index files that can't be used: damaged, or made by another version.
+    pub unusable: usize,
     pub segments: usize,
     pub bytes: u64,
 }
@@ -670,10 +825,13 @@ pub fn status<'a>(case: &Case, segments: impl IntoIterator<Item = &'a Segment>) 
     let mut s = Status::default();
     for seg in segments {
         s.segments += 1;
-        if let Ok(m) = std::fs::metadata(path(&case.segment_path(&seg.file))) {
-            s.indexed += 1;
-            s.bytes += m.len();
+        let p = case.segment_path(&seg.file);
+        match Index::open(&p, seg.rows) {
+            Ok(Some(_)) => s.indexed += 1,
+            Ok(None) => continue,
+            Err(_) => s.unusable += 1,
         }
+        s.bytes += std::fs::metadata(path(&p)).map_or(0, |m| m.len());
     }
     s
 }
@@ -748,8 +906,8 @@ mod tests {
     #[test]
     fn splitting() {
         assert_eq!(list("Failed-password for BOB_1 (uid=0)"), ["failed", "password", "for", "bob", "uid"]);
-        assert_eq!(list("src=10.1.2.3:443:X0"), ["src", "443", "10.1.2.3"]);
-        assert_eq!(list("to 192.168.1.20."), ["192", "168", "192.168.1.20"]);
+        assert_eq!(list("src=10.1.2.3:443:X0"), ["src", "443"]);
+        assert_eq!(list("oid 1.3.6.1.4.1. x10.1.2.3"), ["oid", "x10", "\u{4}1.3.6.1.4.1", "\u{4}10.1.2.3"]);
         assert_eq!(list("v1.2.3 ..."), Vec::<String>::new());
         assert_eq!(list("\u{212a}elvin caf\u{e9}s"), ["kelvin", "caf"]);
     }
@@ -770,6 +928,29 @@ mod tests {
     }
 
     #[test]
+    fn hints_never_rule_out_a_match() {
+        let spellings = [
+            "10.1.2.3", "::ffff:10.1.2.3", "::FFFF:0a01:0203", "0:0:0:0:0:ffff:a01:203", "2001:db8::1", "2001:0DB8:0:0:0:0:0:1",
+            "2001:0db8::0.0.0.1", "2001::1", "2001:0:0:5::", "::1", "0:0:0:0:0:0:0:1", "fe80::1", "00:11:22:aa:bb:cc", "00-11-22-AA-BB-CC",
+            "0011.22aa.bbcc", "001122AABBCC", "255.255.255.255", "0.0.0.0",
+        ];
+        let targets = [
+            "10.1.2.3", "10.1.2.0/24", "10.1.0.0/17", "10.0.0.0/7", "0.0.0.0/0", "2001:db8::1", "2001:db8::/32", "2001::/16", "2001::1",
+            "2001:0:0:5::", "::1", "::/0", "fe80::/10", "fe80::1", "00:11:22:aa:bb:cc", "255.255.255.255", "0.0.0.0",
+        ];
+        let mut hits = 0;
+        for t in targets {
+            for s in spellings {
+                let Matcher::Address { target, bare, .. } = Matcher::new(t).unwrap() else { panic!("{t}") };
+                let slow = Matcher::Address { target, bare, hint: None };
+                assert_eq!(Matcher::new(t).unwrap().is_match(s), slow.is_match(s), "{t} in {s}");
+                hits += usize::from(slow.is_match(s));
+            }
+        }
+        assert!(hits > 40, "{hits}");
+    }
+
+    #[test]
     fn needs() {
         let t = |h, s: &str| Need::Term(h, s.as_bytes().to_vec());
         assert_eq!(Need::text("needle", false, false), t(How::Contains, "needle"));
@@ -778,8 +959,10 @@ mod tests {
             Need::text("aaa-BBB ccc", false, false),
             Need::All(vec![t(How::Exact, "bbb"), t(How::Prefix, "ccc"), t(How::Suffix, "aaa")])
         );
-        assert_eq!(Need::text("10.1.2.3", true, true), t(How::Exact, "10.1.2.3"));
-        assert_eq!(Need::text("10.1.2.3:", false, true), t(How::Suffix, "10.1.2.3"));
+        let d = |h, s: &str| Need::Dotted(h, s.as_bytes().to_vec());
+        assert_eq!(Need::text("10.1.2.3", true, true), d(How::Exact, "10.1.2.3"));
+        assert_eq!(Need::text("10.1.2.3:", false, true), d(How::Suffix, "10.1.2.3"));
+        assert_eq!(Need::has("10.0.0.0/8"), Need::Addr(Target::parse("10.0.0.0/8").unwrap()));
         assert_eq!(Need::text("10.1.2", true, true), Need::Anything);
         assert_eq!(Need::text("ab", true, true), Need::Anything);
         assert_eq!(Need::any([t(How::Exact, "a"), Need::Anything]), Need::Anything);
@@ -796,11 +979,21 @@ mod tests {
             ("10.1.2.3", "from 10.1.2.3:443", true),
             ("10.1.2.3", "at 10.1.2.3.", true),
             ("10.1.2.3", "10.1.2.34 110.1.2.3 5.10.1.2.3 10.1.2.3.4 5..10.1.2.3", false),
+            ("10.1.0.0/16", "from 10.1.9.9 to 10.2.0.1", true),
+            ("10.1.0.0/16", "from 10.2.9.9", false),
+            ("10.9.8.7", "::FFFF:0a09:0807", true),
+            ("2001:db8::1", "[2001:0DB8:0:0:0:0:0:1]:443", true),
+            ("2001:db8::/32", "x 2001:db9::1", false),
+            ("00-11-22-aa-bb-cc", "mac 001122AABBCC, 5", true),
+            ("0011.22aa.bbcc", "MAC=00:11:22:AA:BB:CC", true),
+            ("0011.22aa.bbcc", "0011.22aa.bbcd", false),
+            ("from 10.1.2.3", "from 10.1.2.3:4", true),
+            ("from 10.1.2.3", "from 10.1.2.34", false),
             ("-foo", "a-foo", true),
             ("foo", "foo\u{212a}", false),
             ("aa", "aaa aa", true),
         ] {
-            assert_eq!(Phrase::new(phrase).unwrap().is_match(text), want, "{phrase} in {text}");
+            assert_eq!(Matcher::new(phrase).unwrap().is_match(text), want, "{phrase} in {text}");
         }
         assert!(Phrase::new("--").is_err() && Phrase::new("").is_err());
     }

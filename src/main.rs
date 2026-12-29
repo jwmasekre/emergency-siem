@@ -1,3 +1,4 @@
+mod addr;
 mod case;
 mod engine;
 mod export;
@@ -17,6 +18,7 @@ mod web;
 use anyhow::{Context, Result, anyhow, bail};
 use case::Case;
 use chrono_tz::Tz;
+use datafusion::arrow::datatypes::SchemaRef;
 use clap::{Args, Parser, Subcommand};
 use engine::{Engine, Filter, Table, cell};
 use export::{Encoder, Format, printable, thousands};
@@ -249,14 +251,13 @@ impl OutArgs {
     }
 
     /// Stream a query to stdout or a file.
-    async fn stream(&self, e: &Engine, sql: &str, limit: usize) -> Result<()> {
+    async fn stream(&self, (schema, mut s): (SchemaRef, engine::Batches), limit: usize) -> Result<()> {
         let mut w: Box<dyn Write> = match &self.output {
             Some(p) => {
                 Box::new(std::io::BufWriter::new(std::fs::File::create(p).with_context(|| format!("creating {}", p.display()))?))
             }
             None => Box::new(std::io::stdout().lock()),
         };
-        let (schema, mut s) = e.open_stream(sql).await?;
         let enc = Encoder::new(self.format(), self.excel_safe, &schema);
         w.write_all(&enc.header()?)?;
         let mut n = 0;
@@ -320,7 +321,8 @@ async fn run(cmd: Cmd) -> Result<()> {
             let case = Case::open_or_create(&case)?;
             let s = tokio::task::block_in_place(|| ingest::run(&case, &inputs, &opts))?;
             print_summary(&s, start.elapsed().as_secs_f64(), &tz);
-            let has_index = index::status(&case, case.commits()?.iter().flat_map(|c| &c.segments)).indexed > 0;
+            let has_index = index::status(&case, case.commits()?.iter().flat_map(|c| &c.segments));
+            let has_index = has_index.indexed + has_index.unusable > 0;
             if index || has_index {
                 build_index(&case, workers, false)?;
             }
@@ -353,6 +355,15 @@ async fn run(cmd: Cmd) -> Result<()> {
         Cmd::Search { case, filter, fields, limit, oldest, out } => {
             let e = open(&case)?;
             let f = filter.get()?;
+            // few enough rows to hold: see which columns they use instead of searching twice
+            if fields.is_empty() && out.format() == Format::Csv && (1..=10_000).contains(&limit) {
+                let t = e.search_table(&f, limit, oldest).await?;
+                emit(&t, &out)?;
+                if let Some(p) = &out.output {
+                    eprintln!("wrote {} row(s) to {}", thousands(t.rows.len() as u64), p.display());
+                }
+                return Ok(());
+            }
             let fields = match (fields.is_empty(), out.format()) {
                 (true, Format::Table) => ["_time", "_host", "_app", "_msg"].map(String::from).to_vec(),
                 (true, Format::Raw) => vec!["_raw".into()],
@@ -364,15 +375,15 @@ async fn run(cmd: Cmd) -> Result<()> {
                 }
                 _ => fields,
             };
-            let sql = e.search_sql(&f, &fields, (limit > 0).then_some(limit), 0, oldest)?;
             if out.format() == Format::Table && out.output.is_none() {
-                let t = e.sql(&sql, if limit == 0 { usize::MAX } else { limit }).await?;
+                let t = e.search_table_of(&f, &fields, limit, oldest).await?;
                 print_table(&t, true)?;
                 if limit > 0 && t.rows.len() == limit {
                     eprintln!("(stopped at {limit}; use -n for more, 0 for all)");
                 }
             } else {
-                out.stream(&e, &sql, limit).await?;
+                let s = e.search_stream(&f, &fields, (limit > 0).then_some(limit), 0, oldest).await?;
+                out.stream(s, limit).await?;
             }
         }
         Cmd::Top { case, fields, filter, limit, out } => {
@@ -407,7 +418,7 @@ async fn run(cmd: Cmd) -> Result<()> {
                     eprintln!("(stopped at {limit}; use -n for more, 0 for all)");
                 }
             } else {
-                out.stream(&e, &sql, limit).await?;
+                out.stream(e.open_stream(&sql).await?, limit).await?;
             }
         }
         Cmd::Info { case, sources } => info(&open(&case)?, sources)?,
@@ -468,6 +479,7 @@ fn info(e: &Engine, sources: bool) -> Result<()> {
     writeln!(o, "fields    {}", s.field_counts.len())?;
     let ix = index::status(&e.case, s.commits.iter().flat_map(|c| &c.segments));
     match ix.indexed {
+        n if ix.unusable > 0 => writeln!(o, "index     {n} of {} segments; {} more need rebuilding: run `index`", ix.segments, ix.unusable)?,
         0 => writeln!(o, "index     none")?,
         n => writeln!(o, "index     {n} of {} segments, {:.2} GB", ix.segments, ix.bytes as f64 / 1e9)?,
     }

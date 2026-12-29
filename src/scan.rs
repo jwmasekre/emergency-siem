@@ -2,6 +2,7 @@
 //! index which segments, and which rows in them, are worth reading.
 
 use crate::case::{Case, Segment};
+use crate::addr::Target;
 use crate::engine::parse_cidr;
 use crate::index::{BLOCK_ROWS, Index, Need};
 use async_trait::async_trait;
@@ -226,6 +227,7 @@ fn is_text_column(e: &Expr) -> bool {
 fn need(e: &Expr) -> Need {
     match e {
         Expr::Alias(a) => need(&a.expr),
+        Expr::IsNull(e) if matches!(&**e, Expr::Column(c) if c.name == "_time") => Need::Undated,
         Expr::BinaryExpr(BinaryExpr { left, op, right }) => match op {
             Operator::And => Need::all([need(left), need(right)]),
             Operator::Or => Need::any([need(left), need(right)]),
@@ -238,12 +240,12 @@ fn need(e: &Expr) -> Need {
             text(&l.pattern).map_or(Need::Anything, like)
         }
         Expr::ScalarFunction(f) => match (f.name(), f.args.as_slice()) {
-            ("has_term", [col, v]) if is_text_column(col) => text(v).map_or(Need::Anything, |v| Need::text(v, true, true)),
+            ("has_term", [col, v]) if is_text_column(col) => text(v).map_or(Need::Anything, |v| Need::has(v)),
             ("contains", [col, v]) if is_text_column(col) => text(v).map_or(Need::Anything, |v| Need::text(v, false, false)),
             ("starts_with", [col, v]) if is_text_column(col) => text(v).map_or(Need::Anything, |v| Need::text(v, true, false)),
             ("cidr_match", [col, v]) if is_text_column(col) => match text(v).and_then(parse_cidr) {
-                Some((bits, 32, len)) => Need::Net(bits as u32, len),
-                _ => Need::Anything,
+                Some((bits, width, len)) => Need::Addr(Target::net(bits, width, len)),
+                None => Need::Anything,
             },
             _ => Need::Anything,
         },
@@ -259,8 +261,10 @@ fn compare(col: &Expr, op: Operator, value: &Expr) -> Option<Need> {
         if c.name == "_time" {
             return Some(match op {
                 Operator::Eq => Need::Time(*t, *t),
-                Operator::Gt | Operator::GtEq => Need::Time(*t, i64::MAX),
-                Operator::Lt | Operator::LtEq => Need::Time(i64::MIN, *t),
+                Operator::Gt => Need::Time(t.saturating_add(1), i64::MAX),
+                Operator::GtEq => Need::Time(*t, i64::MAX),
+                Operator::Lt => Need::Time(i64::MIN, t.saturating_sub(1)),
+                Operator::LtEq => Need::Time(i64::MIN, *t),
                 _ => return None,
             });
         }

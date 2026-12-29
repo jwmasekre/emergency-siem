@@ -60,7 +60,8 @@ search for something rare skips nearly everything else. **Results are the same w
 * Once a case has an index, later ingests keep it up to date. If a file is missing or damaged, that part
   of the case is searched in full, and running `index` again repairs it.
 
-Words are runs of ASCII letters and digits, three or longer. IPv4 addresses are also indexed whole.
+Words are runs of ASCII letters and digits, three or longer. IPv4, IPv6 and MAC addresses are stored as numbers,
+so a search for one address, or a whole network, goes straight to it.
 `has word` matches whole words and is the fastest search; plain text, `field=value` and IP ranges use the index too.
 
 ## Search
@@ -72,10 +73,14 @@ Words are runs of ASCII letters and digits, three or longer. IPv4 addresses are 
 | `"failed login"` | text anywhere in the raw line, ignoring case |
 | `has mimikatz` `msg has (failed,denied)` | whole words, ignoring case: `has fail` doesn't match `failed` |
 | `usr=bob*` `usr="bob smith"` | wildcard, exact |
+| `10.1.2.3` `10.1.0.0/16` `2001:db8::1` `00:11:22:33:44:55` | that address or network anywhere, however it's written |
 | `src=10.0.0.0/8` `dst!=@private` | IP ranges |
 | `dst_port=(22,3389)` `rcvd>1000000` | lists, numbers |
 | `msg~"(?i)vpn\|ssl"` | regular expression |
 | `A B` `A OR B` `-A` `( )` | and, or, not, grouping |
+
+Addresses match in any spelling: `2001:db8::1` finds `2001:0DB8:0:0:0:0:0:1`, and `0011.2233.4455` finds
+`00-11-22-33-44-55`. Put quotes around an address to search for exactly that text instead.
 
 `!=` and `-` also keep events that lack the field. Add `usr=*` to require it.
 
@@ -133,6 +138,7 @@ ranges, not real hosts. It refuses to fill the disk or overwrite files.
 |---|---|
 | `src/parse.rs` `rules.rs` `timeparse.rs` | a line to an event |
 | `src/ingest.rs` `case.rs` | files to Parquet segments, and the on-disk format |
+| `src/addr.rs` | finding addresses in text |
 | `src/index.rs` `scan.rs` | the optional term index, and using it to skip data |
 | `src/generate.rs` | synthetic logs |
 | `src/query.rs` `engine.rs` | search language to SQL, and execution (DataFusion) |

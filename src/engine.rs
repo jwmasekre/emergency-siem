@@ -1,7 +1,7 @@
 //! Query engine over a case. All interfaces go through here.
 
 use crate::case::{BUILTIN, Case, Commit};
-use crate::index::Phrase;
+use crate::index::Matcher;
 use crate::query::{self, ident};
 use crate::scan::Events;
 use crate::timeparse;
@@ -16,7 +16,7 @@ use datafusion::execution::context::SQLOptions;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::logical_expr::{ColumnarValue, Volatility, create_udf};
 use datafusion::prelude::{SessionConfig, SessionContext};
-use futures::{Stream, StreamExt};
+use futures::StreamExt;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -40,6 +40,27 @@ pub struct Engine {
     pub case: Case,
     ctx: SessionContext,
     snap: RwLock<Arc<Snapshot>>,
+    /// Segments in the first stretch a limited search reads.
+    pub first_window: usize,
+}
+
+/// A stretch of time, as SQL conditions.
+struct Window {
+    only: String,
+    /// This one and all later ones.
+    onwards: String,
+    /// Share of the case read once this one is done.
+    done: f64,
+}
+
+pub type Batches = futures::stream::BoxStream<'static, Result<RecordBatch>>;
+
+async fn start(ctx: &SessionContext, sql: &str) -> Result<(SchemaRef, Batches)> {
+    let opts = SQLOptions::new().with_allow_ddl(false).with_allow_dml(false).with_allow_statements(false);
+    let df = ctx.sql_with_options(sql, opts).await.map_err(tidy)?;
+    let schema: SchemaRef = Arc::new(df.schema().as_arrow().clone());
+    let s = df.execute_stream().await.map_err(tidy)?;
+    Ok((schema, s.map(|b| b.map_err(tidy)).boxed()))
 }
 
 /// A search and its time range, as every interface passes it in.
@@ -110,7 +131,8 @@ impl Engine {
             Arc::new(has_term),
         ));
         let snap = load(&case, &ctx)?;
-        Ok(Self { case, ctx, snap: RwLock::new(Arc::new(snap)) })
+        let first_window = std::thread::available_parallelism().map_or(8, |n| n.get()).max(8) * 2;
+        Ok(Self { case, ctx, snap: RwLock::new(Arc::new(snap)), first_window })
     }
 
     pub fn snapshot(&self) -> Arc<Snapshot> {
@@ -131,16 +153,16 @@ impl Engine {
     }
 
     /// Start read-only SQL. DDL, DML (including COPY) and SET are refused by the planner.
-    pub async fn open_stream(&self, sql: &str) -> Result<(SchemaRef, impl Stream<Item = Result<RecordBatch>> + Send + Unpin + use<>)> {
-        let opts = SQLOptions::new().with_allow_ddl(false).with_allow_dml(false).with_allow_statements(false);
-        let df = self.ctx.sql_with_options(sql, opts).await.map_err(tidy)?;
-        let schema: SchemaRef = Arc::new(df.schema().as_arrow().clone());
-        let s = df.execute_stream().await.map_err(tidy)?;
-        Ok((schema, s.map(|b| b.map_err(tidy))))
+    pub async fn open_stream(&self, sql: &str) -> Result<(SchemaRef, Batches)> {
+        start(&self.ctx, sql).await
     }
 
     pub async fn sql(&self, sql: &str, limit: usize) -> Result<Table> {
-        let (schema, mut stream) = self.open_stream(sql).await?;
+        let (schema, stream) = self.open_stream(sql).await?;
+        Self::collect(schema, stream, limit).await
+    }
+
+    async fn collect(schema: SchemaRef, mut stream: Batches, limit: usize) -> Result<Table> {
         let columns = schema.fields().iter().map(|f| f.name().clone()).collect();
         let mut t = Table { columns, rows: vec![], truncated: false };
         while let Some(b) = stream.next().await {
@@ -156,6 +178,99 @@ impl Engine {
     }
 
     pub fn search_sql(&self, f: &Filter, fields: &[String], limit: Option<usize>, offset: usize, oldest: bool) -> Result<String> {
+        self.window_sql(f, fields, limit, offset, oldest, "TRUE")
+    }
+
+    /// Matching events in time order. With a limit, reads the case a stretch of time at a time,
+    /// so it can stop without looking at the rest. Same results as running `search_sql`.
+    pub async fn search_stream(&self, f: &Filter, fields: &[String], limit: Option<usize>, offset: usize, oldest: bool) -> Result<(SchemaRef, Batches)> {
+        let windows = match limit {
+            Some(_) => self.windows(f, oldest),
+            None => vec![],
+        };
+        let Some(limit) = limit.filter(|_| windows.len() > 1) else {
+            return self.open_stream(&self.search_sql(f, fields, limit, offset, oldest)?).await;
+        };
+        // each window holds events strictly after (in output order) those of the one before
+        let want = offset.saturating_add(limit);
+        let sql = |w: &str| self.window_sql(f, fields, Some(want), 0, oldest, w);
+        let sqls = windows.iter().map(|w| Ok((sql(&w.only)?, sql(&w.onwards)?, w.done))).collect::<Result<Vec<_>>>()?;
+        let (schema, first) = self.open_stream(&sqls[0].0).await?;
+        let state = (Some(first), 0, sqls, self.ctx.clone(), 0, 0);
+        let s = futures::stream::try_unfold(state, move |(mut now, mut at, sqls, ctx, mut seen, mut given)| async move {
+            loop {
+                let Some(stream) = now.as_mut().filter(|_| given < limit) else { return Ok(None) };
+                if let Some(b) = stream.next().await {
+                    let b = b?;
+                    let skip = offset.saturating_sub(seen).min(b.num_rows());
+                    let take = (limit - given).min(b.num_rows() - skip);
+                    seen += b.num_rows();
+                    given += take;
+                    if take > 0 {
+                        return Ok(Some((b.slice(skip, take), (now, at, sqls, ctx, seen, given))));
+                    }
+                    continue;
+                }
+                // at this rate, is stopping early likely? If not, read everything left in one go,
+                // which is quicker than doing it in stretches
+                at += 1;
+                now = match sqls.get(at) {
+                    Some((only, onwards, _)) => {
+                        let likely = seen as f64 / sqls[at - 1].2 >= want as f64 * 2.0;
+                        let sql = if likely { only } else { onwards };
+                        let next = start(&ctx, sql).await?.1;
+                        if !likely {
+                            at = sqls.len();
+                        }
+                        Some(next)
+                    }
+                    None => None,
+                };
+            }
+        });
+        Ok((schema, s.boxed()))
+    }
+
+    /// Conditions splitting time into stretches, in output order: the first covers about
+    /// `first_window` segments, each later one four times more, and the last everything else.
+    /// Cores run idle at the end of each stretch, so a case has to be big enough to be worth it.
+    fn windows(&self, f: &Filter, oldest: bool) -> Vec<Window> {
+        let snap = self.snapshot();
+        let mut edges: Vec<i64> = snap
+            .commits
+            .iter()
+            .flat_map(|c| &c.segments)
+            .filter(|s| f.from.is_none_or(|t| s.max_time >= Some(t)) && f.to.is_none_or(|t| s.min_time < Some(t)))
+            .filter_map(|s| if oldest { s.min_time } else { s.max_time })
+            .collect();
+        edges.sort_unstable();
+        if !oldest {
+            edges.reverse();
+        }
+        let mut step = self.first_window;
+        let mut at = step;
+        let mut cuts = vec![];
+        while at + step * 3 < edges.len() {
+            cuts.push((edges[at], at as f64 / edges.len() as f64));
+            step *= 4;
+            at += step;
+        }
+        cuts.dedup_by_key(|c| c.0);
+        // `cut` itself belongs to the later window
+        let (before, after) = if oldest { ("<", ">=") } else { (">", "<=") };
+        let mut out = vec![];
+        let mut onwards = "TRUE".to_string();
+        for (cut, done) in cuts {
+            let cut = query::timestamp(cut);
+            out.push(Window { only: format!("{onwards} AND \"_time\" {before} {cut}"), onwards, done });
+            // undated events sort last either way
+            onwards = format!("(\"_time\" {after} {cut} OR \"_time\" IS NULL)");
+        }
+        out.push(Window { only: onwards.clone(), onwards, done: 1.0 });
+        out
+    }
+
+    fn window_sql(&self, f: &Filter, fields: &[String], limit: Option<usize>, offset: usize, oldest: bool, window: &str) -> Result<String> {
         let snap = self.snapshot();
         let cols = if fields.is_empty() {
             "*".to_string()
@@ -165,8 +280,9 @@ impl Engine {
         };
         let dir = if oldest { "ASC" } else { "DESC" };
         let mut sql = format!(
-            "SELECT {cols} FROM events WHERE {} ORDER BY \"_time\" {dir} NULLS LAST, \"_file\" {dir}, \"_offset\" {dir}",
-            self.condition(f)?
+            "SELECT {cols} FROM events WHERE {}{} ORDER BY \"_time\" {dir} NULLS LAST, \"_file\" {dir}, \"_offset\" {dir}",
+            self.condition(f)?,
+            if window == "TRUE" { String::new() } else { format!(" AND {window}") }
         );
         if let Some(l) = limit {
             sql += &format!(" LIMIT {l}");
@@ -177,9 +293,37 @@ impl Engine {
         Ok(sql)
     }
 
+    /// Matching events as a table without the extracted fields that none of them have.
+    /// Reads the case once, but holds the rows in memory.
+    pub async fn search_table(&self, f: &Filter, limit: usize, oldest: bool) -> Result<Table> {
+        let (schema, s) = self.search_stream(f, &[], Some(limit), 0, oldest).await?;
+        let t = Self::collect(schema, s, limit).await?;
+        // built-in columns first, then fields, most common first
+        let mut keep: Vec<(usize, usize)> = vec![];
+        for (i, c) in t.columns.iter().enumerate() {
+            let used = t.rows.iter().filter(|r| !r[i].is_null()).count();
+            if let Some(b) = crate::case::BUILTIN.iter().position(|b| b == c) {
+                keep.push((b, i));
+            } else if used > 0 {
+                keep.push((crate::case::BUILTIN.len() + t.rows.len() - used, i));
+            }
+        }
+        keep.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| t.columns[a.1].cmp(&t.columns[b.1])));
+        let columns = keep.iter().map(|(_, i)| t.columns[*i].clone()).collect();
+        let rows = t.rows.into_iter().map(|mut r| keep.iter().map(|(_, i)| r[*i].take()).collect()).collect();
+        Ok(Table { columns, rows, truncated: t.truncated })
+    }
+
+    /// Matching events as a table of the given fields. `limit` 0 means all.
+    pub async fn search_table_of(&self, f: &Filter, fields: &[String], limit: usize, oldest: bool) -> Result<Table> {
+        let (schema, s) = self.search_stream(f, fields, (limit > 0).then_some(limit), 0, oldest).await?;
+        Self::collect(schema, s, if limit == 0 { usize::MAX } else { limit }).await
+    }
+
     /// Matching events as objects holding only the fields each event has.
     pub async fn search(&self, f: &Filter, fields: &[String], limit: usize, offset: usize, oldest: bool) -> Result<Vec<Map<String, Value>>> {
-        let t = self.sql(&self.search_sql(f, fields, Some(limit), offset, oldest)?, limit).await?;
+        let (schema, s) = self.search_stream(f, fields, Some(limit), offset, oldest).await?;
+        let t = Self::collect(schema, s, limit).await?;
         Ok(t.rows
             .into_iter()
             .map(|r| t.columns.iter().cloned().zip(r).filter(|(_, v)| !v.is_null()).collect())
@@ -402,7 +546,7 @@ fn to_bits(ip: IpAddr) -> (u128, u8) {
 }
 
 /// The address at the start of `ip`, `ip:port:iface` or `[v6]:port`.
-fn leading_ip(s: &str) -> Option<IpAddr> {
+pub fn leading_ip(s: &str) -> Option<IpAddr> {
     let s = s.trim();
     if let Some(r) = s.strip_prefix('[') {
         return r.split(']').next()?.parse().ok();
@@ -435,7 +579,7 @@ fn cidr_match(args: &[ColumnarValue]) -> datafusion::error::Result<ColumnarValue
 
 fn has_term(args: &[ColumnarValue]) -> datafusion::error::Result<ColumnarValue> {
     let phrase = constant(args, "has_term: the phrase must be a constant")?;
-    let phrase = Phrase::new(phrase).map_err(|e| DataFusionError::Plan(e.to_string()))?;
+    let phrase = Matcher::new(phrase).map_err(|e| DataFusionError::Plan(e.to_string()))?;
     test_each(&args[0], |v| phrase.is_match(v))
 }
 

@@ -320,6 +320,11 @@ fn awkward() -> String {
         "src=[10.77.1.1] dst=10.77.1.2:80:X1 b=2",
         "100%_sure under_score back\\slash caf\u{e9}s",
         "ab cd ef 12",
+        "peer 2001:0DB8:0:0:0:0:0:1 up, src:2001:db8::2:443 x=2001:db8::1:51234:X0 a=1",
+        "mac 02-00-5E-aa-bb-cc then 0200.5eaa.bbcc and 02005eaabbcc",
+        "IN=eth0 MAC=02:00:5e:aa:bb:cd:02:00:5e:aa:bb:cc:08:00 SRC=172.31.9.9 DST=2001:db8:7::9 smac=02:00:5e:aa:bb:cc",
+        "ver 10.1.2.3.4 x10.1.2.3 210.1.2.3 10.1.2.35 999.1.2.3",
+        "std::string 12:00:05 dead::beef fe80::1%eth0",
     ];
     for (i, o) in odd.iter().enumerate() {
         // spread them through the segment, between blocks of ordinary lines
@@ -347,7 +352,13 @@ async fn index_never_changes_answers() {
         "needle", "eedle-on", "needle-one", "NEEDLE", "has needle", "has needle-one", "has prefixneedleone", "inner=needle",
         "inner has needle", "vendor=\"zebra corp\"", "vendor has zebra", "vendor=zeb*", "kelvin", "has kelvin", "glass",
         "fook", "has fook", "escAped", "msg=\"escAped \\\"quoted\\\" value\"", "path=\"C:\\temp\\new\"", "new", "who=*brien*",
-        "10.1.2.3", "has 10.1.2.3", "has 110.1.2.34", "10.1.2", "0.1.2.3", "has 1.3.6.1.4.1", "1.3.6.1",
+        "10.1.2.3", "\"10.1.2.3\"", "\"0.1.2.3\"", "\"10.1.2.3.\"", "\"10.1.2.3 \"", "\".1.2.3\"", "\"10.1.2.3.4\"", "\"99.1.2.3\"",
+        "\"to 10.1.2.3\"", "has \"to 10.1.2.3\"", "\"SRC=172.31.9.9\"", "\"2.31.9.9 \"", "\"72.31.9\"", "\"0.0.3.7\"", "\"10.0.3.\"",
+        "10.0.3.7", "10.0.3.0/24", "172.31.0.0/16", "0.0.0.0/0", "::/0", "2001:db8::1", "2001:db8::2", "has 2001:DB8:0::1", "2001:db8::/32",
+        "2001:db8:7::/48", "x=2001:db8::1", "dst=2001:db8:7::9", "dst=2001:db8::/32", "dead::beef", "fe80::1", "\"2001:db8::2\"",
+        "02:00:5e:aa:bb:cc", "02-00-5e-aa-bb-cc", "0200.5eaa.bbcc", "has 02005eaabbcc", "mac=02:00:5e:aa:bb:cd", "smac=0200.5eaa.bbcc",
+        "smac!=0200.5eaa.bbcc", "\"02:00:5e:aa:bb:cc\"", "-10.0.3.0/24 n=12345", "10.9.8.7", "has (10.9.8.7,2001:db8::1,needle)",
+        "has 10.1.2.3", "has 110.1.2.34", "10.1.2", "0.1.2.3", "has 1.3.6.1.4.1", "1.3.6.1",
         "src=10.9.8.7", "src=10.9.0.0/16", "dst=10.9.0.0/16", "src=10.77.0.0/16", "src=10.77.1.1", "dst=10.77.1.2",
         "dst=10.77.1.2/32", "src_ip=10.0.3.7", "src=10.0.3.7", "src=10.0.3.0/24", "src=@private", "src=10.0.0.0/8",
         "100%_sure", "under_score", "back\\slash", "caf\u{e9}s", "ab", "ef 12", "has ab", "zzzz", "longterm", "has longterm",
@@ -385,7 +396,8 @@ async fn index_never_changes_answers() {
     let hits = |s: &str| plain.iter().find(|p| p.0 == s).unwrap().1.split(' ').next().unwrap().parse::<u64>().unwrap();
     for (s, n) in [
         ("has needle", 2), ("needle", 3), ("inner=needle", 1), ("has kelvin", 1), ("has fook", 0), ("fook", 1), ("has 10.1.2.3", 1),
-        ("10.1.2.3", 1), ("src=10.9.0.0/16", 1), ("dst=10.9.0.0/16", 1), ("n=12345", 1), ("has bob", 1), ("msg has (777,888)", 2), (&long, 1), (&pieces[1], 1), (&pieces[3], 0), (&pieces[6], 1), (&pieces[9], 1),
+        ("10.1.2.3", 1), ("\"10.1.2.3\"", 2), ("2001:db8::1", 1), ("0200.5eaa.bbcc", 2), ("mac=02:00:5e:aa:bb:cd", 1),
+        ("2001:db8::/32", 2), ("172.31.0.0/16", 1), ("src=10.9.0.0/16", 1), ("dst=10.9.0.0/16", 1), ("n=12345", 1), ("has bob", 1), ("msg has (777,888)", 2), (&long, 1), (&pieces[1], 1), (&pieces[3], 0), (&pieces[6], 1), (&pieces[9], 1),
     ] {
         assert_eq!(hits(s), n, "{s}");
     }
@@ -474,5 +486,66 @@ async fn generated_logs_are_exact_repeatable_and_searchable() {
         let good = count(&e, "_time>=2026-07-01 _time<\"2026-07-04 00:00:01\"").await;
         let (lines, messy) = (m.counts["lines"], m.counts["messy"]);
         assert!(good >= lines - messy && good <= lines && messy <= 1, "{k:?}: {good} of {lines}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn limited_export_keeps_only_used_columns() {
+    let d = Dir::new();
+    d.write("a.log", "2026-07-04 12:00:00 h app[1]: aa=1 bb=2\n2026-07-04 12:00:01 h app[1]: bb=3 cc=4\n2026-07-04 12:00:02 h app[1]: dd=5 ee=6\n");
+    d.ingest_with(|_| {});
+    let e = d.engine();
+    let extra = |t: &crate::engine::Table| t.columns[crate::case::BUILTIN.len()..].join(",");
+    let t = e.search_table(&q("bb=*"), 10, true).await.unwrap();
+    assert_eq!(t.columns[..crate::case::BUILTIN.len()], crate::case::BUILTIN);
+    assert_eq!(extra(&t), "bb,aa,cc");
+    let bb: Vec<_> = t.rows.iter().map(|r| r[crate::case::BUILTIN.len()].as_str().unwrap()).collect();
+    assert_eq!(bb, ["2", "3"]);
+    assert_eq!(extra(&e.search_table(&q(""), 1, false).await.unwrap()), "dd,ee");
+    let none = e.search_table(&q("nosuchtext"), 5, true).await.unwrap();
+    assert_eq!((none.rows.len(), extra(&none).as_str()), (0, ""));
+}
+
+/// Limited searches read time in stretches. They must return exactly what one big query does.
+#[tokio::test(flavor = "multi_thread")]
+async fn newest_first_returns_the_same_events() {
+    let d = Dir::new();
+    d.write("a.log", lines(0..60_000));
+    d.write("b.log", lines(20_000..50_000)); // overlaps in time, so there are ties
+    d.write("c.log", format!("no time here n=1 x=2\n2031-01-01 00:00:00 h app[1]: n=2 x=3\n{}", lines(100..20_000)));
+    d.write("d.log", "nothing dated n=5 x=2\nor here n=6 x=2\n");
+    d.ingest_with(|_| {});
+    let mut e = d.engine();
+    assert!(e.snapshot().commits.iter().map(|c| c.segments.len()).sum::<usize>() > 8);
+    let day = |s| Some(crate::timeparse::user_input(s).unwrap());
+    let filters = [
+        q(""), q("n=777"), q("action=deny"), q("n=(1,2,5,6)"), q("nosuchthing"), q("x=*"), q("_time>=2031-01-01"),
+        Filter { q: "action=deny".into(), from: day("2026-07-04 12:10:00"), to: day("2026-07-04 14:00:00") },
+        Filter { q: "".into(), from: day("2030-01-01"), to: None },
+    ];
+    for index in [false, true] {
+        if index {
+            d.index();
+        }
+        for (i, f) in filters.iter().enumerate() {
+            for oldest in [false, true] {
+                for (limit, offset) in [(1, 0), (100, 0), (100, 37), (5000, 0), (7, 9000), (usize::MAX >> 1, 0)] {
+                    if limit > 1_000_000 && i != 3 {
+                        continue; // everything: once is enough
+                    }
+                    let plain = e.sql(&e.search_sql(f, &[], Some(limit), offset, oldest).unwrap(), limit).await.unwrap();
+                    for first in [1, 3, 1000] {
+                        e.first_window = first;
+                        let (schema, mut s) = e.search_stream(f, &[], Some(limit), offset, oldest).await.unwrap();
+                        assert_eq!(schema.fields().len(), plain.columns.len());
+                        let mut got = vec![];
+                        while let Some(b) = futures::StreamExt::next(&mut s).await {
+                            got.extend(crate::engine::rows(&b.unwrap()).unwrap());
+                        }
+                        assert!(got == plain.rows, "filter {i} oldest={oldest} limit={limit} offset={offset} first={first}: {} vs {}", got.len(), plain.rows.len());
+                    }
+                }
+            }
+        }
     }
 }

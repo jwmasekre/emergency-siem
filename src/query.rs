@@ -2,6 +2,7 @@
 //!
 //!   action=deny dst_port=(22,3389) -src=10.0.0.0/8 "login failed" (usr=bob* OR usr=alice)
 
+use crate::addr::{Addr, Target};
 use crate::case::BUILTIN;
 use crate::timeparse;
 use anyhow::{Result, anyhow, bail};
@@ -13,12 +14,16 @@ pub const HELP: &str = r#"SEARCH LANGUAGE
   field=val*              * is a wildcard, unless the value is quoted
   field=(a,b,c)           any of these
   field=10.0.0.0/8        IP in network; also matches ip:port values
+  field=2001:db8::1       IPv6 and MAC addresses match in any spelling
   field=@private          RFC 1918, loopback and link-local addresses
   field=*                 field is present
   field!=...              negates any of the above; also keeps events without the field
   field>5  >=  <  <=      numeric comparison (text if the value isn't a number)
   has word  field has word      whole words, any case: fastest with an index (see `index`)
-                          has fail doesn't match "failed"; has 10.1.2.3 works; so does has (a,b)
+                          has fail doesn't match "failed"; lists work: has (a,b)
+  10.1.2.3  10.1.0.0/16  2001:db8::1  00:11:22:33:44:55
+                          that address or network anywhere, however it's written
+                          (quote it to search for exactly that text instead)
   field~regex  field!~regex     regular expression; (?i) ignores case
   A B    A OR B    NOT A    -A    ( ... )     AND is implied and binds tighter than OR
 
@@ -235,6 +240,10 @@ impl<'a> Lexer<'a> {
                         "OR" | "||" => Tok::Or,
                         "AND" | "&&" => Tok::And,
                         "NOT" => Tok::Not,
+                        // an address on its own means that address, not text that happens to contain it
+                        w if Target::parse(w).is_some() => {
+                            Tok::Term { field: "_raw".into(), op: "has", value: Value::Bare(w.to_string()) }
+                        }
                         w => Tok::Text(w.to_string()),
                     });
                     continue;
@@ -328,7 +337,7 @@ fn term(col: &str, op: &str, value: &Value) -> Result<String> {
                 if v.contains('*') && matches!(value, Value::Bare(_)) {
                     bail!("has matches whole words, so * doesn't work with it; use {col}={v} or just the text");
                 }
-                crate::index::Phrase::new(&v)?;
+                crate::index::Matcher::new(&v)?;
                 Ok(format!("has_term({c}, {})", literal(&v)))
             };
             match value {
@@ -383,6 +392,12 @@ fn equals(c: &str, value: &Value, is_int: bool, is_time: bool) -> Result<String>
         }
         if parse_net(s).is_some() {
             return Ok(format!("cidr_match({c}, {})", literal(s)));
+        }
+        // IPv6 and MAC addresses have many spellings
+        match Target::parse(s).map(|t| t.lo) {
+            Some(Addr::Mac(_)) => return Ok(format!("has_term({c}, {})", literal(s))),
+            Some(_) if s.contains(':') => return Ok(format!("cidr_match({c}, {})", literal(s))),
+            _ => {}
         }
         if s.contains('*') {
             let pattern = s.split('*').map(like_escape).collect::<Vec<_>>().join("%");
@@ -452,6 +467,10 @@ mod tests {
             ("_level<=3", r#""_level" <= 3"#),
             ("12:55:02", r#""_raw" ILIKE '%12:55:02%'"#),
             ("action!=*", r#"("action" IS NOT NULL) IS NOT TRUE"#),
+            ("10.1.2.3 \"10.1.2.3\"", r#"(has_term("_raw", '10.1.2.3') AND "_raw" ILIKE '%10.1.2.3%')"#),
+            ("10.0.0.0/8 OR 2001:db8::1", r#"(has_term("_raw", '10.0.0.0/8') OR has_term("_raw", '2001:db8::1'))"#),
+            ("srcMac=00-11-22-33-44-55", r#"has_term("srcMac", '00-11-22-33-44-55')"#),
+            ("src=2001:db8::1", r#"cidr_match("src", '2001:db8::1')"#),
             ("has bob", r#"has_term("_raw", 'bob')"#),
             ("foo action has \"a b\" n>5", r#"("_raw" ILIKE '%foo%' AND has_term("action", 'a b') AND TRY_CAST("n" AS DOUBLE) > 5)"#),
             ("action=deny HAS (a1,b2)", r#"("action" = 'deny' AND (has_term("_raw", 'a1') OR has_term("_raw", 'b2')))"#),
