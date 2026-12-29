@@ -1,16 +1,16 @@
 //! Query engine over a case. All interfaces go through here.
 
 use crate::case::{BUILTIN, Case, Commit};
+use crate::index::Phrase;
 use crate::query::{self, ident};
+use crate::scan::Events;
 use crate::timeparse;
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail};
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanBuilder, RecordBatch, StringViewArray};
 use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef, TimeUnit, TimestampMicrosecondType};
 use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
 use datafusion::common::ScalarValue;
 use datafusion::datasource::empty::EmptyTable;
-use datafusion::datasource::file_format::parquet::ParquetFormat;
-use datafusion::datasource::listing::{ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl};
 use datafusion::error::DataFusionError;
 use datafusion::execution::context::SQLOptions;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
@@ -101,6 +101,13 @@ impl Engine {
             DataType::Boolean,
             Volatility::Immutable,
             Arc::new(cidr_match),
+        ));
+        ctx.register_udf(create_udf(
+            "has_term",
+            vec![DataType::Utf8View, DataType::Utf8],
+            DataType::Boolean,
+            Volatility::Immutable,
+            Arc::new(has_term),
         ));
         let snap = load(&case, &ctx)?;
         Ok(Self { case, ctx, snap: RwLock::new(Arc::new(snap)) })
@@ -280,7 +287,6 @@ fn load(case: &Case, ctx: &SessionContext) -> Result<Snapshot> {
     let mut counts: BTreeMap<&str, u64> = BTreeMap::new();
     let mut parsers: BTreeMap<String, u64> = BTreeMap::new();
     let (mut events, mut undated, mut min_time, mut max_time) = (0, 0, None, None);
-    let mut urls = Vec::new();
     for s in commits.iter().flat_map(|c| &c.segments) {
         events += s.rows;
         undated += s.undated;
@@ -292,9 +298,6 @@ fn load(case: &Case, ctx: &SessionContext) -> Result<Snapshot> {
         for (k, n) in &s.parsers {
             *parsers.entry(k.clone()).or_default() += n;
         }
-        let p = case.segment_path(&s.file);
-        let url = url::Url::from_file_path(&p).map_err(|_| anyhow!("bad path {}", p.display()))?;
-        urls.push(ListingTableUrl::try_new(url, None).context("segment path")?);
     }
     let mut field_counts: Vec<(String, u64)> = counts.into_iter().map(|(k, n)| (k.to_string(), n)).collect();
     field_counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -316,14 +319,11 @@ fn load(case: &Case, ctx: &SessionContext) -> Result<Snapshot> {
             .collect::<Vec<_>>(),
     ));
     ctx.deregister_table("events")?;
-    if urls.is_empty() {
+    if commits.iter().all(|c| c.segments.is_empty()) {
         ctx.register_table("events", Arc::new(EmptyTable::new(schema)))?;
     } else {
-        let opts = ListingOptions::new(Arc::new(ParquetFormat::default()))
-            .with_session_config_options(ctx.state().config())
-            .with_file_extension(".parquet");
-        let cfg = ListingTableConfig::new_with_multi_paths(urls).with_listing_options(opts).with_schema(schema);
-        ctx.register_table("events", Arc::new(ListingTable::try_new(cfg)?))?;
+        let segments = commits.iter().flat_map(|c| &c.segments);
+        ctx.register_table("events", Arc::new(Events::try_new(case, segments, schema, &ctx.copied_config())?))?;
     }
     Ok(Snapshot { commits, columns, field_counts, parsers, events, undated, min_time, max_time })
 }
@@ -413,7 +413,8 @@ fn leading_ip(s: &str) -> Option<IpAddr> {
     }
 }
 
-fn parse_cidr(s: &str) -> Option<(u128, u8, u8)> {
+/// (address bits, address width, prefix length)
+pub fn parse_cidr(s: &str) -> Option<(u128, u8, u8)> {
     let (ip, len) = s.split_once('/').map_or((s, None), |(a, b)| (a, Some(b)));
     let (bits, width) = to_bits(ip.trim().parse().ok()?);
     let len = len.map_or(Some(width), |l| l.trim().parse().ok()).filter(|l| *l <= width)?;
@@ -421,25 +422,38 @@ fn parse_cidr(s: &str) -> Option<(u128, u8, u8)> {
 }
 
 fn cidr_match(args: &[ColumnarValue]) -> datafusion::error::Result<ColumnarValue> {
-    let ColumnarValue::Scalar(ScalarValue::Utf8(Some(net))) = &args[1] else {
-        return Err(DataFusionError::Plan("cidr_match: the network must be a constant, like '10.0.0.0/8'".into()));
-    };
+    let net = constant(args, "cidr_match: the network must be a constant, like '10.0.0.0/8'")?;
     let (bits, width, len) = parse_cidr(net)
         .ok_or_else(|| DataFusionError::Plan(format!("cidr_match: '{net}' isn't a network like 10.0.0.0/8")))?;
     let shift = (width - len) as u32;
     let top = |x: u128| x.checked_shr(shift).unwrap_or(0);
     let want = top(bits);
-    let scalar = matches!(args[0], ColumnarValue::Scalar(_));
-    let col: ArrayRef = args[0].clone().into_array(1)?;
+    test_each(&args[0], |v| leading_ip(v).map(to_bits).is_some_and(|(b, w)| w == width && top(b) == want))
+}
+
+// ---------------------------------------------------------------- has_term(text, 'phrase')
+
+fn has_term(args: &[ColumnarValue]) -> datafusion::error::Result<ColumnarValue> {
+    let phrase = constant(args, "has_term: the phrase must be a constant")?;
+    let phrase = Phrase::new(phrase).map_err(|e| DataFusionError::Plan(e.to_string()))?;
+    test_each(&args[0], |v| phrase.is_match(v))
+}
+
+fn constant<'a>(args: &'a [ColumnarValue], or: &str) -> datafusion::error::Result<&'a str> {
+    match &args[1] {
+        ColumnarValue::Scalar(ScalarValue::Utf8(Some(s))) => Ok(s),
+        _ => Err(DataFusionError::Plan(or.into())),
+    }
+}
+
+fn test_each(arg: &ColumnarValue, f: impl Fn(&str) -> bool) -> datafusion::error::Result<ColumnarValue> {
+    let col: ArrayRef = arg.clone().into_array(1)?;
     let col = col.as_string_view();
     let mut out = BooleanBuilder::with_capacity(col.len());
-    for v in col.iter() {
-        out.append_option(v.map(|v| leading_ip(v).map(to_bits).is_some_and(|(b, w)| w == width && top(b) == want)));
-    }
+    col.iter().for_each(|v| out.append_option(v.map(&f)));
     let out = out.finish();
-    Ok(if scalar {
-        ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?)
-    } else {
-        ColumnarValue::Array(Arc::new(out))
+    Ok(match arg {
+        ColumnarValue::Scalar(_) => ColumnarValue::Scalar(ScalarValue::try_from_array(&out, 0)?),
+        ColumnarValue::Array(_) => ColumnarValue::Array(Arc::new(out)),
     })
 }

@@ -44,6 +44,10 @@ impl Dir {
         f(&mut o);
         ingest::run(&self.case(), &[self.0.join("logs")], &o).unwrap()
     }
+    fn index(&self) -> usize {
+        let c = self.case();
+        crate::index::update(&c, &c.lock().unwrap(), Some(4), true, true).unwrap()
+    }
     pub fn engine(&self) -> Engine {
         Engine::open(self.case()).unwrap()
     }
@@ -296,4 +300,179 @@ async fn field_names_cannot_collide_with_internal_queries() {
     }
     assert!(e.fields(&q("b=1")).await.unwrap().len() >= 7);
     assert_eq!(e.search(&q("events=3"), &["events".into(), "a.b".into()], 5, 0, false).await.unwrap().len(), 1);
+}
+
+fn long_term() -> String {
+    (0..600).map(|i| format!("q{i}")).collect()
+}
+
+/// Terms at every awkward position the index has to get right.
+fn awkward() -> String {
+    let mut t = lines(0..30_000);
+    let odd = [
+        "needle-one at start",
+        "prefixneedleone glued",
+        "Needle_One \u{212a}elvin gla\u{17f}s fook\u{212a}",
+        r#"{"msg":"esc\u0041ped \"quoted\" value","path":"C:\\temp\\new","n":7}"#,
+        r#"a=1 path="C:\temp\" who="o\"brien x""#,
+        "from 110.1.2.34 to 10.1.2.3. via 5.10.1.2.3 oid 1.3.6.1.4.1",
+        "src=::ffff:10.9.8.7 dst=[::ffff:0a09:0807]:80 a=1",
+        "src=[10.77.1.1] dst=10.77.1.2:80:X1 b=2",
+        "100%_sure under_score back\\slash caf\u{e9}s",
+        "ab cd ef 12",
+    ];
+    for (i, o) in odd.iter().enumerate() {
+        // spread them through the segment, between blocks of ordinary lines
+        t += &lines(30_000 + i * 3000..33_000 + i * 3000);
+        t += o;
+        t.push('\n');
+    }
+    t += &format!("{} longterm tail\n", "z".repeat(5000));
+    t += &format!("{} blob\n{}\n", long_term(), lines(70_000..73_000));
+    t
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn index_never_changes_answers() {
+    let d = Dir::new();
+    d.write("a.log", awkward());
+    d.write("b.log", "2026-08-01 00:00:00 later sshd[9]: session opened for bob\n");
+    d.ingest_with(|o| {
+        o.rules = RuleSet::parse(
+            "[[rule]]\nname='cut'\ncontains='glued'\nregex='prefix(?<inner>needle)one'\nset={vendor='zebra corp'}\n",
+        )
+        .unwrap()
+    });
+    let queries = [
+        "needle", "eedle-on", "needle-one", "NEEDLE", "has needle", "has needle-one", "has prefixneedleone", "inner=needle",
+        "inner has needle", "vendor=\"zebra corp\"", "vendor has zebra", "vendor=zeb*", "kelvin", "has kelvin", "glass",
+        "fook", "has fook", "escAped", "msg=\"escAped \\\"quoted\\\" value\"", "path=\"C:\\temp\\new\"", "new", "who=*brien*",
+        "10.1.2.3", "has 10.1.2.3", "has 110.1.2.34", "10.1.2", "0.1.2.3", "has 1.3.6.1.4.1", "1.3.6.1",
+        "src=10.9.8.7", "src=10.9.0.0/16", "dst=10.9.0.0/16", "src=10.77.0.0/16", "src=10.77.1.1", "dst=10.77.1.2",
+        "dst=10.77.1.2/32", "src_ip=10.0.3.7", "src=10.0.3.7", "src=10.0.3.0/24", "src=@private", "src=10.0.0.0/8",
+        "100%_sure", "under_score", "back\\slash", "caf\u{e9}s", "ab", "ef 12", "has ab", "zzzz", "longterm", "has longterm",
+        "n=12345", "n=(12345,54321,5)", "n=1234*", "n=*2345", "n=1*45", "n>59990", "msg=\"hit 777\"", "msg has 777",
+        "msg has (777,888)", "msg~^hit.777$", "action=deny n=12340", "action=deny -n=12340", "action!=deny", "NOT has hit",
+        "n=5 OR n=6 OR has needle", "n=5 OR ab", "has bob", "host=later", "_app=sshd has opened", "_severity=info n=77",
+        "(n=5 OR n=6) (msg has 5 OR msg has 6)", "nosuchthinganywhere", "has nosuchthinganywhere", "_file=*b.log", "_rule=cut",
+        "_time>=\"2026-07-31\"", "_time>=\"2026-07-31\" has bob", "_time<\"2026-07-04 12:00:10\"", "_time=\"2026-07-04 12:00:05\" n=5",
+    ];
+    let long = long_term();
+    let pieces = [
+        long.clone(), format!("has {long}"), format!("{long} blob"), format!("has {}", &long[..200]), long[..130].into(), long[90..140].into(),
+        long[777..1300].into(), long[1500..].into(), format!("{}*", &long[..150]), format!("{} blob", &long[1000..]), "zzzzzzzzzz".into(),
+        format!("_msg={long}"), format!("_msg=*{}*", &long[300..500]), format!("_msg={}*", &long[..300]),
+    ];
+    let queries: Vec<&str> = queries.into_iter().chain(pieces.iter().map(String::as_str)).collect();
+    let sql = [
+        "contains(_raw, 'eedle')", "starts_with(_msg, 'hit 77')", "_msg LIKE 'hit 7_7'", "_msg NOT LIKE 'hit%'", "has_term(_raw, 'needle') IS NOT TRUE",
+        "'12345' = n", "n IN ('5','77')", "n NOT IN ('5','77')", "upper(n) = '5'", "concat(n, 'x') = '5x'", "_raw LIKE '%a\\bc%'",
+        "n = '5' AND n IS NOT NULL", "CASE WHEN n = '5' THEN true ELSE action = 'deny' END", "n BETWEEN '777' AND '778'",
+    ];
+    async fn all(e: &Engine, queries: &[&str], sql: &[&str]) -> Vec<(String, String)> {
+        let mut out = vec![];
+        for s in queries {
+            let rows = e.search(&q(s), &[], 40, 0, true).await.unwrap_or_else(|x| panic!("{s}: {x}"));
+            out.push((s.to_string(), format!("{} {}", count(e, s).await, serde_json::to_string(&rows).unwrap())));
+        }
+        for s in sql {
+            let t = e.sql(&format!("SELECT count(*), min(_offset), sum(_offset) FROM events WHERE {s}"), 9).await.unwrap();
+            out.push((s.to_string(), format!("{:?}", t.rows)));
+        }
+        out
+    }
+    let plain = all(&d.engine(), &queries, &sql).await;
+    let hits = |s: &str| plain.iter().find(|p| p.0 == s).unwrap().1.split(' ').next().unwrap().parse::<u64>().unwrap();
+    for (s, n) in [
+        ("has needle", 2), ("needle", 3), ("inner=needle", 1), ("has kelvin", 1), ("has fook", 0), ("fook", 1), ("has 10.1.2.3", 1),
+        ("10.1.2.3", 1), ("src=10.9.0.0/16", 1), ("dst=10.9.0.0/16", 1), ("n=12345", 1), ("has bob", 1), ("msg has (777,888)", 2), (&long, 1), (&pieces[1], 1), (&pieces[3], 0), (&pieces[6], 1), (&pieces[9], 1),
+    ] {
+        assert_eq!(hits(s), n, "{s}");
+    }
+    let built = d.index();
+    assert!(built >= 2 && d.index() == 0, "rebuilds only what's missing");
+    let same = |a: &[(String, String)], b: &[(String, String)]| {
+        for (a, b) in a.iter().zip(b) {
+            assert_eq!(a, b);
+        }
+    };
+    same(&plain, &all(&d.engine(), &queries, &sql).await);
+
+    // damage every index file in turn: answers must not change, and nothing may panic
+    let files: Vec<PathBuf> = std::fs::read_dir(d.0.join("case/segments")).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "idx")).collect();
+    assert_eq!(files.len(), built);
+    let some = ["needle", "has needle", "n=12345", "src=10.0.3.0/24", "has bob"];
+    let want: Vec<_> = plain.iter().filter(|p| some.contains(&p.0.as_str())).cloned().collect();
+    let mut order = some.to_vec();
+    order.sort_by_key(|s| plain.iter().position(|p| p.0 == *s));
+    for damage in 0..5 {
+        let goods: Vec<_> = files.iter().map(|f| std::fs::read(f).unwrap()).collect();
+        for (i, f) in files.iter().enumerate() {
+            let good = &goods[i];
+            let mut bad = good.clone();
+            match damage {
+                0 => bad.truncate(good.len() / 2),
+                1 => bad.clear(),
+                2 => bad.iter_mut().skip(8).step_by(97).for_each(|b| *b ^= 0x55),
+                3 => { let n = bad.len(); bad[n - 12] ^= 1 }
+                _ => bad = goods[(i + 1) % goods.len()].clone(), // another segment's
+            }
+            std::fs::write(f, &bad).unwrap();
+        }
+        same(&want, &all(&d.engine(), &order, &[]).await);
+        assert_eq!(d.index(), built, "damage {damage}");
+        for f in &files {
+            std::fs::remove_file(f).unwrap();
+        }
+        d.index();
+    }
+    let c = d.case();
+    assert_eq!(crate::index::remove(&c, &c.lock().unwrap()).unwrap(), built);
+    same(&want, &all(&d.engine(), &order, &[]).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn generated_logs_are_exact_repeatable_and_searchable() {
+    use crate::generate::{Kind, Options, parse_start, run};
+    let d = Dir::new();
+    let opts = |workers| Options {
+        size: 12_345_678,
+        files: 2,
+        start: parse_start("2026-07-01").unwrap(),
+        days: 3.0,
+        seed: 5,
+        sources: vec![],
+        messy: 1.0,
+        plant: Some("planted-marker 203.0.113.77".into()),
+        plant_count: 13,
+        workers: Some(workers),
+    };
+    let a = run(&d.0.join("logs"), &opts(8), true).unwrap();
+    let b = run(&d.0.join("again"), &opts(1), true).unwrap();
+    assert_eq!(a.counts, b.counts);
+    let read = |m: &crate::generate::Made| m.files.iter().map(|f| std::fs::read(f).unwrap()).collect::<Vec<_>>();
+    let (x, y) = (read(&a), read(&b));
+    assert!(x == y, "same options, same bytes, whatever the thread count");
+    assert_eq!(x.iter().map(Vec::len).sum::<usize>(), 12_345_678);
+    assert!(run(&d.0.join("logs"), &opts(1), true).is_err(), "never overwrites");
+    let other = run(&d.0.join("other"), &Options { seed: 6, ..opts(4) }, true).unwrap();
+    assert!(read(&other) != x);
+
+    d.ingest_with(|_| {});
+    d.index();
+    let e = d.engine();
+    assert_eq!(count(&e, "").await, a.counts["lines"]);
+    assert_eq!(count(&e, "has planted-marker").await, 13);
+    assert_eq!(count(&e, "has 203.0.113.77 planted-marker").await, 13);
+    // every source is understood: undamaged lines have the right time
+    for k in <Kind as clap::ValueEnum>::value_variants() {
+        let dir = Dir::new();
+        let o = Options { size: 300_000, files: 1, sources: vec![*k], messy: 0.0, plant: None, plant_count: 0, ..opts(2) };
+        let m = run(&dir.0.join("logs"), &o, true).unwrap();
+        dir.ingest_with(|o| o.year = Some(2026));
+        let e = dir.engine();
+        let good = count(&e, "_time>=2026-07-01 _time<\"2026-07-04 00:00:01\"").await;
+        let (lines, messy) = (m.counts["lines"], m.counts["messy"]);
+        assert!(good >= lines - messy && good <= lines && messy <= 1, "{k:?}: {good} of {lines}");
+    }
 }

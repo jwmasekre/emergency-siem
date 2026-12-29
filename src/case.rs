@@ -3,6 +3,7 @@
 //!   case.json            marker and format version
 //!   commits/000001.json  one per atomic batch: sources (with SHA-256) and segments
 //!   segments/*.parquet   the events
+//!   segments/*.idx       optional term index, see index.rs
 //!   tmp/                 query spill space
 //!
 //! A segment exists only once a commit names it, and commits are written with an atomic
@@ -158,7 +159,7 @@ impl Case {
         write_atomic(&self.dir.join("commits").join(format!("{next:06}.json")), &serde_json::to_vec(c)?)
     }
 
-    /// Delete segments left by an interrupted ingest. Requires the write lock.
+    /// Delete segments (and index files) left by an interrupted ingest. Requires the write lock.
     pub fn sweep(&self, _lock: &WriteLock, commits: &[Commit]) -> Result<usize> {
         let live: HashSet<&str> = commits.iter().flat_map(|c| &c.segments).map(|s| s.file.as_str()).collect();
         let mut n = 0;
@@ -166,9 +167,15 @@ impl Case {
             let e = e?;
             let name = e.file_name();
             let name = name.to_string_lossy();
-            if name.starts_with("seg-") && name.ends_with(".parquet") && !live.contains(name.as_ref()) {
+            let Some((stem, ext)) = name.split_once('.').filter(|(s, _)| s.starts_with("seg-")) else { continue };
+            let orphan = match ext {
+                "parquet" | "idx" => !live.contains(format!("{stem}.parquet").as_str()),
+                "idx-tmp" => true,
+                _ => false,
+            };
+            if orphan {
                 fs::remove_file(e.path())?;
-                n += 1;
+                n += usize::from(ext == "parquet");
             }
         }
         Ok(n)

@@ -17,6 +17,8 @@ pub const HELP: &str = r#"SEARCH LANGUAGE
   field=*                 field is present
   field!=...              negates any of the above; also keeps events without the field
   field>5  >=  <  <=      numeric comparison (text if the value isn't a number)
+  has word  field has word      whole words, any case: fastest with an index (see `index`)
+                          has fail doesn't match "failed"; has 10.1.2.3 works; so does has (a,b)
   field~regex  field!~regex     regular expression; (?i) ignores case
   A B    A OR B    NOT A    -A    ( ... )     AND is implied and binds tighter than OR
 
@@ -27,6 +29,7 @@ STANDARD FIELDS (extracted fields use their own names)
 EXAMPLES
   action=deny dst_port=(22,3389) src_ip!=@private
   _level<=3 -_app=cron "authentication failure"
+  has mimikatz OR msg has ("access denied",lockout)
   usr=* (msg~"(?i)vpn|ssl" OR rcvd>10000000)
 "#;
 
@@ -158,7 +161,7 @@ impl<'a> Lexer<'a> {
         if self.rest().starts_with('"') {
             return Ok(Value::Quoted(self.quoted()?));
         }
-        if self.rest().starts_with('(') && matches!(op, "=" | "==" | "!=") {
+        if self.rest().starts_with('(') && matches!(op, "=" | "==" | "!=" | "has") {
             self.i += 1;
             let mut items = Vec::new();
             loop {
@@ -190,7 +193,10 @@ impl<'a> Lexer<'a> {
 
     fn tokens(mut self) -> Result<Vec<Tok>> {
         let mut out = Vec::new();
+        // a bare word just read: it's a field name if `has` comes next
+        let mut word: Option<&str> = None;
         loop {
+            let before = word.take();
             self.until(|c| !c.is_whitespace());
             let r = self.rest();
             let Some(c) = r.chars().next() else { return Ok(out) };
@@ -212,6 +218,19 @@ impl<'a> Lexer<'a> {
                         continue;
                     }
                     let w = self.bare();
+                    if matches!(w, "has" | "HAS") {
+                        self.until(|c| !c.is_whitespace());
+                        let value = self.value("has")?;
+                        let field = before.unwrap_or("_raw").to_string();
+                        if before.is_some() {
+                            out.pop();
+                        }
+                        out.push(Tok::Term { field, op: "has", value });
+                        continue;
+                    }
+                    if !matches!(w, "OR" | "||" | "AND" | "&&" | "NOT") {
+                        word = Some(w);
+                    }
                     out.push(match w {
                         "OR" | "||" => Tok::Or,
                         "AND" | "&&" => Tok::And,
@@ -297,11 +316,26 @@ fn term(col: &str, op: &str, value: &Value) -> Result<String> {
     let is_time = col == "_time";
     let scalar = |v: &Value| match v {
         Value::Bare(s) | Value::Quoted(s) => Ok(s.clone()),
-        Value::List(_) => Err(anyhow!("a list only works with = and !=")),
+        Value::List(_) => Err(anyhow!("a list only works with =, != and has")),
     };
     Ok(match op {
         "=" | "==" => equals(&c, value, is_int, is_time)?,
         "!=" => format!("({}) IS NOT TRUE", equals(&c, value, is_int, is_time)?),
+        "has" if is_int || is_time => bail!("{col} isn't text, so has can't search it"),
+        "has" => {
+            let one = |v: &Value| {
+                let v = scalar(v)?;
+                if v.contains('*') && matches!(value, Value::Bare(_)) {
+                    bail!("has matches whole words, so * doesn't work with it; use {col}={v} or just the text");
+                }
+                crate::index::Phrase::new(&v)?;
+                Ok(format!("has_term({c}, {})", literal(&v)))
+            };
+            match value {
+                Value::List(items) => join(items.iter().map(one).collect::<Result<_>>()?, " OR "),
+                v => one(v)?,
+            }
+        }
         "~" | "!~" => {
             let re = scalar(value)?;
             regex::Regex::new(&re).map_err(|e| anyhow!("bad regex: {e}"))?;
@@ -418,6 +452,11 @@ mod tests {
             ("_level<=3", r#""_level" <= 3"#),
             ("12:55:02", r#""_raw" ILIKE '%12:55:02%'"#),
             ("action!=*", r#"("action" IS NOT NULL) IS NOT TRUE"#),
+            ("has bob", r#"has_term("_raw", 'bob')"#),
+            ("foo action has \"a b\" n>5", r#"("_raw" ILIKE '%foo%' AND has_term("action", 'a b') AND TRY_CAST("n" AS DOUBLE) > 5)"#),
+            ("action=deny HAS (a1,b2)", r#"("action" = 'deny' AND (has_term("_raw", 'a1') OR has_term("_raw", 'b2')))"#),
+            ("NOT has bob", r#"(has_term("_raw", 'bob')) IS NOT TRUE"#),
+            ("\"has\" bob", r#"("_raw" ILIKE '%has%' AND "_raw" ILIKE '%bob%')"#),
         ] {
             assert_eq!(c(q).unwrap(), sql, "query: {q}");
         }
@@ -440,6 +479,11 @@ mod tests {
             ("actoin=1", "similar: action"),
             ("mac=1", "similar: srcMac"),
             ("action~(", "bad regex"),
+            ("has", "missing value"),
+            ("has --", "at least one letter"),
+            ("has bo*", "whole words"),
+            ("nope has x", "no field named"),
+            ("_level has 3", "isn't text"),
             ("_time>banana", "as a time"),
         ] {
             let e = c(q).unwrap_err().to_string();

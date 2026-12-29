@@ -42,6 +42,27 @@ emergency-siem rules test my.toml weird.log       # see how lines would parse
 emergency-siem ingest mycase weird.log --rules my.toml
 ```
 
+### Index (optional)
+
+```
+emergency-siem index mycase                       # add one to an existing case
+emergency-siem ingest mycase D:\syslog --index    # or build it as part of ingest
+emergency-siem index mycase --remove
+```
+
+The index records which small blocks of the case each word occurs in, much like Kusto's term index, so a
+search for something rare skips nearly everything else. **Results are the same with or without it.**
+
+* It helps when hunting for something specific: an address, a user, a host name, a hash. It does nothing for
+  common words or for counting over everything, so skip it if that's all you need.
+* On 5 GB of generated logs (20 million lines), a search with three matches went from 1.1 s to 0.08 s. Building
+  the index took about as long as ingesting, and made the case about a fifth bigger.
+* Once a case has an index, later ingests keep it up to date. If a file is missing or damaged, that part
+  of the case is searched in full, and running `index` again repairs it.
+
+Words are runs of ASCII letters and digits, three or longer. IPv4 addresses are also indexed whole.
+`has word` matches whole words and is the fastest search; plain text, `field=value` and IP ranges use the index too.
+
 ## Search
 
 `emergency-siem syntax` prints the full reference. The same language works in all three interfaces.
@@ -49,6 +70,7 @@ emergency-siem ingest mycase weird.log --rules my.toml
 | | |
 |---|---|
 | `"failed login"` | text anywhere in the raw line, ignoring case |
+| `has mimikatz` `msg has (failed,denied)` | whole words, ignoring case: `has fail` doesn't match `failed` |
 | `usr=bob*` `usr="bob smith"` | wildcard, exact |
 | `src=10.0.0.0/8` `dst!=@private` | IP ranges |
 | `dst_port=(22,3389)` `rcvd>1000000` | lists, numbers |
@@ -81,6 +103,21 @@ Read-only, one table (`events`), case-sensitive column names. Extracted fields a
 `TRY_CAST(rcvd AS BIGINT)` for arithmetic. Segments are ordinary Parquet files, so DuckDB, pandas and
 the like can read `mycase/segments/*.parquet` too.
 
+## Test data
+
+`generate` makes synthetic logs of any size, for stress tests and practice:
+
+```
+emergency-siem generate testlogs --size 200GB --files 20
+emergency-siem generate testlogs2 --size 5GB --sources asa,linux,windows --plant "needle-123" --plant-count 3
+```
+
+It mixes ten kinds of source (SonicWall, ASA, FortiGate, Palo Alto, Linux, RFC 5424 and JSON applications, web,
+DNS/DHCP, Windows) with day and night rhythm, and damages 0.1% of lines by default (`--messy`).
+`testlogs.summary.json` records how many lines of each kind were written, to check results against. The same options
+give the same files, as long as you set `--start`. Addresses and domains come from private and reserved
+ranges, not real hosts. It refuses to fill the disk or overwrite files.
+
 ## Security notes
 
 * `serve` listens on 127.0.0.1 only, and needs the token in the link it prints. There are no user accounts
@@ -96,6 +133,8 @@ the like can read `mycase/segments/*.parquet` too.
 |---|---|
 | `src/parse.rs` `rules.rs` `timeparse.rs` | a line to an event |
 | `src/ingest.rs` `case.rs` | files to Parquet segments, and the on-disk format |
+| `src/index.rs` `scan.rs` | the optional term index, and using it to skip data |
+| `src/generate.rs` | synthetic logs |
 | `src/query.rs` `engine.rs` | search language to SQL, and execution (DataFusion) |
 | `src/main.rs` `tui.rs` `web.rs` `web/index.html` | the three interfaces |
 | `examples/quickscan.rs` | the original one-pass scanner: `cargo run --release --example quickscan -- <file>` |

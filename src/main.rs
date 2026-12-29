@@ -1,10 +1,13 @@
 mod case;
 mod engine;
 mod export;
+mod generate;
+mod index;
 mod ingest;
 mod parse;
 mod query;
 mod rules;
+mod scan;
 #[cfg(test)]
 mod tests;
 mod timeparse;
@@ -59,9 +62,24 @@ enum Cmd {
         /// MB of log text per segment; lower it on machines with little memory
         #[arg(long, default_value_t = 64, value_parser = clap::value_parser!(u16).range(1..=1024))]
         chunk_mb: u16,
+        /// Also build the search index (a case that already has one keeps it up to date anyway)
+        #[arg(long)]
+        index: bool,
         /// Ingest even files whose content is already in the case
         #[arg(long)]
         force: bool,
+    },
+    /// Index the words in a case, to make searches for rare ones much faster
+    ///
+    /// Optional, and safe to add or remove at any time: results are the same either way.
+    /// Helps most when looking for something specific (an address, a user, a host name).
+    Index {
+        case: PathBuf,
+        /// Delete the index instead
+        #[arg(long)]
+        remove: bool,
+        #[arg(long)]
+        workers: Option<usize>,
     },
     /// Browse a case in the web browser (this machine only)
     Serve {
@@ -136,6 +154,44 @@ enum Cmd {
     /// Work with parsing rules
     #[command(subcommand)]
     Rules(RulesCmd),
+    /// Make synthetic log files of any size, for stress tests and practice
+    ///
+    /// Mixes ten kinds of source, with day and night rhythm and some broken lines. The same
+    /// options and --start always give the same files. Addresses and names are all reserved
+    /// for testing. Line counts go in a .summary.json file beside the folder.
+    Generate {
+        /// Folder to write to
+        out: PathBuf,
+        /// Total size, e.g. 500MB, 50GB, 1TB
+        #[arg(long, short = 's', value_parser = generate::parse_size)]
+        size: u64,
+        /// Split it over this many files
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=100_000))]
+        files: u32,
+        /// First day covered (default: so that the logs end today)
+        #[arg(long, value_parser = generate::parse_start)]
+        start: Option<chrono::DateTime<chrono::Utc>>,
+        /// Days covered
+        #[arg(long, default_value_t = 7.0)]
+        days: f64,
+        /// Only these kinds of source, comma-separated
+        #[arg(long, value_enum, value_delimiter = ',')]
+        sources: Vec<generate::Kind>,
+        /// Percentage of lines to damage: cut short, not UTF-8, very long, ...
+        #[arg(long, default_value_t = 0.1)]
+        messy: f64,
+        /// Text to hide in some lines, to test finding it
+        #[arg(long)]
+        plant: Option<String>,
+        /// How many lines to hide it in
+        #[arg(long, default_value_t = 1, requires = "plant")]
+        plant_count: u64,
+        /// Change this for different logs
+        #[arg(long, default_value_t = 1)]
+        seed: u64,
+        #[arg(long)]
+        workers: Option<usize>,
+    },
     /// Explain the search language
     Syntax,
 }
@@ -249,7 +305,7 @@ fn zone(s: &str) -> Result<Tz> {
 
 async fn run(cmd: Cmd) -> Result<()> {
     match cmd {
-        Cmd::Ingest { case, inputs, rules, tz, year, workers, chunk_mb, force } => {
+        Cmd::Ingest { case, inputs, rules, tz, year, workers, chunk_mb, index, force } => {
             let opts = ingest::Options {
                 tz: zone(&tz)?,
                 year,
@@ -264,6 +320,30 @@ async fn run(cmd: Cmd) -> Result<()> {
             let case = Case::open_or_create(&case)?;
             let s = tokio::task::block_in_place(|| ingest::run(&case, &inputs, &opts))?;
             print_summary(&s, start.elapsed().as_secs_f64(), &tz);
+            let has_index = index::status(&case, case.commits()?.iter().flat_map(|c| &c.segments)).indexed > 0;
+            if index || has_index {
+                build_index(&case, workers, false)?;
+            }
+        }
+        Cmd::Generate { out, size, files, start, days, sources, messy, plant, plant_count, seed, workers } => {
+            let start = start.unwrap_or_else(|| {
+                let today = chrono::Utc::now().date_naive().and_time(chrono::NaiveTime::MIN).and_utc();
+                today - chrono::Duration::days(days.clamp(0.0, 36_500.0).ceil() as i64)
+            });
+            let o = generate::Options { size, files, start, days, seed, sources, messy, plant, plant_count, workers };
+            let began = std::time::Instant::now();
+            let m = tokio::task::block_in_place(|| generate::run(&out, &o, false))?;
+            let secs = began.elapsed().as_secs_f64();
+            println!("{} lines, {:.2} GB in {} file(s), {secs:.1}s ({:.0} MB/s)", thousands(m.counts["lines"]), size as f64 / 1e9, m.files.len(), size as f64 / 1e6 / secs);
+            println!("line counts: {}", m.summary.display());
+        }
+        Cmd::Index { case, remove, workers } => {
+            let case = Case::open(&case)?;
+            if remove {
+                println!("removed {} index file(s)", index::remove(&case, &case.lock()?)?);
+            } else {
+                build_index(&case, workers, true)?;
+            }
         }
         Cmd::Serve { case, port } => web::serve(open(&case)?, port).await?,
         Cmd::Tui { case } => {
@@ -338,6 +418,14 @@ async fn run(cmd: Cmd) -> Result<()> {
     Ok(())
 }
 
+fn build_index(case: &Case, workers: Option<usize>, verify: bool) -> Result<()> {
+    let start = std::time::Instant::now();
+    let n = tokio::task::block_in_place(|| index::update(case, &case.lock()?, workers, verify, false))?;
+    let s = index::status(case, case.commits()?.iter().flat_map(|c| &c.segments));
+    println!("indexed {n} segment(s) in {:.1}s; the index takes {:.2} GB", start.elapsed().as_secs_f64(), s.bytes as f64 / 1e9);
+    Ok(())
+}
+
 fn print_summary(s: &ingest::Summary, secs: f64, tz: &str) {
     println!(
         "ingested {} events from {} file(s), {:.2} GB in {:.1}s",
@@ -378,6 +466,11 @@ fn info(e: &Engine, sources: bool) -> Result<()> {
     writeln!(o, "span      {} to {} UTC", show(s.min_time), show(s.max_time))?;
     writeln!(o, "sources   {}", files.len())?;
     writeln!(o, "fields    {}", s.field_counts.len())?;
+    let ix = index::status(&e.case, s.commits.iter().flat_map(|c| &c.segments));
+    match ix.indexed {
+        0 => writeln!(o, "index     none")?,
+        n => writeln!(o, "index     {n} of {} segments, {:.2} GB", ix.segments, ix.bytes as f64 / 1e9)?,
+    }
     for (p, n) in &s.parsers {
         writeln!(o, "parser    {}: {}", printable(p), thousands(*n))?;
     }
@@ -508,6 +601,9 @@ mod cli_tests {
             "search c -action=allow -n 2",
             "fields c",
             "hist c --from 2026-07-04",
+            "index c --remove",
+            "generate d -s 5GB --files 3 --sources asa,web --plant x --plant-count 4 --start 2026-07-01",
+            "ingest c logs --index",
         ] {
             Cli::try_parse_from(["x"].into_iter().chain(args.split(' '))).unwrap_or_else(|e| panic!("{args}: {e}"));
         }

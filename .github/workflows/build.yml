@@ -42,6 +42,9 @@ jobs:
           mkdir logs && echo '<13>Jul  4 12:00:00 host app[1]: user=alice action=deny' > logs/a.log
           "$exe" ingest smoke logs
           "$exe" search smoke 'action=deny' -f raw | grep alice
+          "$exe" generate made --size 20MB --plant needle-123 --plant-count 3
+          "$exe" ingest smoke made --index
+          test "$("$exe" search smoke 'has needle-123' -f raw | grep -c needle-123)" = 3
       - name: Package
         run: |
           python3 .github/third_party.py ${{ matrix.target }} || python .github/third_party.py ${{ matrix.target }}
