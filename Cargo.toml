@@ -1,5 +1,5 @@
 [package]
-name = "syslog_parser"
+name = "emergency-siem"
 version = "0.10.0"
 edition = "2024"
 rust-version = "1.90"

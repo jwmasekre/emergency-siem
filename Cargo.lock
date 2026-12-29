@@ -1689,6 +1689,42 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "91622ff5e7162018101f2fea40d6ebf4a78bbe5a49736a2020649edf9693679e"
 
 [[package]]
+name = "emergency-siem"
+version = "0.10.0"
+dependencies = [
+ "ahash",
+ "anyhow",
+ "axum",
+ "bzip2",
+ "chrono",
+ "chrono-tz",
+ "clap",
+ "crossterm",
+ "csv",
+ "datafusion",
+ "encoding_rs_io",
+ "flate2",
+ "futures",
+ "getrandom 0.3.4",
+ "memchr",
+ "memmap2",
+ "mimalloc",
+ "ratatui",
+ "rayon",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "sysinfo",
+ "tokio",
+ "toml",
+ "url",
+ "walkdir",
+ "zip",
+ "zstd",
+]
+
+[[package]]
 name = "encoding_rs"
 version = "0.8.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3726,42 +3762,6 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-io-kit",
  "windows",
-]
-
-[[package]]
-name = "syslog_parser"
-version = "0.10.0"
-dependencies = [
- "ahash",
- "anyhow",
- "axum",
- "bzip2",
- "chrono",
- "chrono-tz",
- "clap",
- "crossterm",
- "csv",
- "datafusion",
- "encoding_rs_io",
- "flate2",
- "futures",
- "getrandom 0.3.4",
- "memchr",
- "memmap2",
- "mimalloc",
- "ratatui",
- "rayon",
- "regex",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "sysinfo",
- "tokio",
- "toml",
- "url",
- "walkdir",
- "zip",
- "zstd",
 ]
 
 [[package]]

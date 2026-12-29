@@ -1,7 +1,7 @@
 # Parsing rules for formats the built-in parser doesn't recognise.
 #
-#   syslog_parser rules test my-rules.toml weird.log     # try rules on a few lines
-#   syslog_parser ingest CASE weird.log --rules my-rules.toml
+#   emergency-siem rules test my-rules.toml weird.log     # try rules on a few lines
+#   emergency-siem ingest CASE weird.log --rules my-rules.toml
 #
 # Rules are tried in order and the first match wins. Lines no rule matches fall
 # back to the built-in parser. By default a rule sees the text AFTER any syslog

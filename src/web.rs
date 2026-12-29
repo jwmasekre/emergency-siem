@@ -75,7 +75,7 @@ async fn guard(State(app): S, req: Request, next: Next) -> Response {
     if host != format!("127.0.0.1:{}", app.port) && host != format!("localhost:{}", app.port) {
         return (StatusCode::FORBIDDEN, "wrong host").into_response();
     }
-    let cookie_name = format!("syslog_parser_{}", app.port); // cookies are shared across ports
+    let cookie_name = format!("emergency_siem_{}", app.port); // cookies are shared across ports
     let offered = req.uri().query().and_then(|q| q.split('&').find_map(|p| p.strip_prefix("token=")));
     if req.uri().path() == "/" && offered.is_some_and(|t| same(t, &app.token)) {
         let cookie = format!("{cookie_name}={}; HttpOnly; SameSite=Strict; Path=/", app.token);

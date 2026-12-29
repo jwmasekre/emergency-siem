@@ -7,14 +7,14 @@ One executable, no services to install, works offline.
 ## Quick start
 
 Download the archive for Windows or Linux (x64) from
-[Releases](https://github.com/jwmasekre/emergency-siem/releases) and unpack it. The program inside is
-`syslog_parser`. To build it yourself: `cargo build --release` (Rust 1.90 or later).
+[Releases](https://github.com/jwmasekre/emergency-siem/releases) and unpack it.
+To build it yourself: `cargo build --release` (Rust 1.90 or later).
 
 ```
-syslog_parser ingest  mycase  D:\syslog          # files and/or folders
-syslog_parser serve   mycase                       # web UI, prints a link to open
-syslog_parser tui     mycase                       # terminal UI
-syslog_parser search  mycase  'action=deny dst_port=(22,3389) src_ip!=@private'
+emergency-siem ingest  mycase  D:\syslog            # files and/or folders
+emergency-siem serve   mycase                       # web UI, prints a link to open
+emergency-siem tui     mycase                       # terminal UI
+emergency-siem search  mycase  'action=deny dst_port=(22,3389) src_ip!=@private'
 ```
 
 ## Ingest
@@ -37,14 +37,14 @@ Timestamps without a year get one from the file's modified time, or `--year`.
 Describe them in a small rules file: a regex with named groups, delimited columns, JSON, or key=value.
 
 ```
-syslog_parser rules example > my.toml            # annotated examples to edit
-syslog_parser rules test my.toml weird.log       # see how lines would parse
-syslog_parser ingest mycase weird.log --rules my.toml
+emergency-siem rules example > my.toml            # annotated examples to edit
+emergency-siem rules test my.toml weird.log       # see how lines would parse
+emergency-siem ingest mycase weird.log --rules my.toml
 ```
 
 ## Search
 
-`syslog_parser syntax` prints the full reference. The same language works in all three interfaces.
+`emergency-siem syntax` prints the full reference. The same language works in all three interfaces.
 
 | | |
 |---|---|
@@ -73,7 +73,7 @@ Most take `--from`/`--to` and `-o FILE`; `--help` on any command has details.
 ### SQL
 
 ```
-syslog_parser sql mycase "SELECT src_ip, count(DISTINCT dst_ip) AS targets FROM events
+emergency-siem sql mycase "SELECT src_ip, count(DISTINCT dst_ip) AS targets FROM events
                           WHERE dst_port = '3389' GROUP BY src_ip ORDER BY targets DESC LIMIT 20"
 ```
 

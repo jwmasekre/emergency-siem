@@ -1,8 +1,8 @@
 First release. A portable emergency SIEM: point it at a pile of syslog files, get a compressed, searchable case folder.
 
 ```
-syslog_parser ingest mycase path/to/logs
-syslog_parser serve  mycase      # web UI; or: tui, search, top, hist, sql
+emergency-siem ingest mycase path/to/logs
+emergency-siem serve  mycase      # web UI; or: tui, search, top, hist, sql
 ```
 
 - Reads plain text, UTF-16, gz, zst, bz2 and zip; safe to interrupt and rerun

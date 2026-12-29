@@ -28,7 +28,7 @@ static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 /// Portable emergency SIEM: bulk-ingest syslog into a case folder, then search it
 /// from a web UI, a terminal UI or the command line.
 #[derive(Parser)]
-#[command(version, after_help = "Start with:\n  syslog_parser ingest CASE LOGS...\n  syslog_parser serve CASE")]
+#[command(version, after_help = "Start with:\n  emergency-siem ingest CASE LOGS...\n  emergency-siem serve CASE")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
